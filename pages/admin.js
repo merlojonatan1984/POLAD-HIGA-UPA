@@ -498,6 +498,109 @@ function ModalTurno({ turno, efectivos, horasAsig, onClose, onGuardar, onElimina
   )
 }
 
+// ── Estadística de un efectivo (botón 📊 en la ficha de Personal) ──
+// Solo lee. Se vuelve a leer de la base cada vez que se abre y cada 30 segundos mientras está abierta,
+// así los números siempre son los que hay en ese momento (guardias asignadas y disponibilidad cargada).
+function EstadisticaEfectivo({ ef, onClose }) {
+  const [filas, setFilas] = useState(null)
+  const [error, setError] = useState('')
+  const [hora, setHora] = useState('')
+  const cargar = async () => {
+    try {
+      const sectores = SECTORES_POR_LUGAR[APP_LUGAR] || []
+      const [tRes, dRes] = await Promise.all([
+        supabase.from('turnos').select('mes, anio, dia, turno, sector').eq('legajo', ef.legajo).in('sector', sectores).limit(10000),
+        supabase.from('disponibilidad').select('mes, anio, dia').eq('legajo', ef.legajo).eq('lugar', APP_LUGAR).limit(10000),
+      ])
+      if (tRes.error || dRes.error) throw new Error((tRes.error || dRes.error).message || 'No se pudo leer')
+      const por = {}
+      const get = (a, m) => { const k = a * 100 + m; if (!por[k]) por[k] = { anio: a, mes: m, guardias: 0, dias: new Set() }; return por[k] }
+      for (const t of (tRes.data || [])) get(parseInt(t.anio, 10), parseInt(t.mes, 10)).guardias++
+      for (const r of (dRes.data || [])) get(parseInt(r.anio, 10), parseInt(r.mes, 10)).dias.add(parseInt(r.dia, 10))
+      const lista = Object.values(por).sort((a, b) => (b.anio * 100 + b.mes) - (a.anio * 100 + a.mes))
+      setFilas(lista)
+      setError('')
+      setHora(new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }))
+    } catch (e) {
+      setError('No se pudo leer la estadística: ' + (e.message || e))
+    }
+  }
+  useEffect(() => {
+    cargar()
+    const id = setInterval(cargar, 30000)
+    return () => clearInterval(id)
+  }, [ef.legajo])
+  const fmt = x => Number(x).toLocaleString('es-AR', { maximumFractionDigits: 1 })
+  const conGuardias = (filas || []).filter(f => f.guardias > 0)
+  const conDisp = (filas || []).filter(f => f.dias.size > 0)
+  const totalG = conGuardias.reduce((a, f) => a + f.guardias, 0)
+  const promG = conGuardias.length ? totalG / conGuardias.length : 0
+  const caja = (titulo, valor, sub, color) => (
+    <div style={{ background: `${color}14`, border: `0.5px solid ${color}40`, borderRadius: 8, padding: '10px 12px' }}>
+      <div style={{ fontSize: 10, color: 'var(--text-muted)', marginBottom: 3 }}>{titulo}</div>
+      <div style={{ fontSize: 20, fontWeight: 500, color, lineHeight: 1.1 }}>{valor}</div>
+      {sub && <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 3 }}>{sub}</div>}
+    </div>
+  )
+  return (
+    <div style={{ position:'fixed',inset:0,background:'rgba(0,0,0,0.6)',zIndex:50,display:'flex',alignItems:'center',justifyContent:'center',padding:20 }} onClick={onClose}>
+      <div style={{ background:'#13151f',borderRadius:12,border:'0.5px solid rgba(200,168,75,0.2)',width:'100%',maxWidth:560,maxHeight:'90vh',display:'flex',flexDirection:'column',overflow:'hidden' }} onClick={e => e.stopPropagation()}>
+        <div style={{ padding:'14px 16px',borderBottom:'0.5px solid rgba(200,168,75,0.15)',display:'flex',justifyContent:'space-between',alignItems:'center',background:'rgba(200,168,75,0.06)',gap:10 }}>
+          <div style={{ minWidth:0 }}>
+            <h3 style={{ fontSize:14,fontWeight:500,color:'#c8a84b',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap' }}>📊 {ef.nombre}</h3>
+            <div style={{ fontSize:10,color:'var(--text-muted)',marginTop:2 }}>Leg. {ef.legajo} · {APP_LUGAR}</div>
+          </div>
+          <div style={{ display:'flex',gap:6,flexShrink:0 }}>
+            <button className="btn btn-sm" onClick={cargar}>Actualizar</button>
+            <button className="btn btn-sm" onClick={onClose}>Cerrar</button>
+          </div>
+        </div>
+        <div style={{ padding:16,overflowY:'auto',flex:1 }}>
+          {error && <div className="alert alert-err" style={{ marginBottom:12 }}>{error}</div>}
+          {!filas && !error && <div style={{ fontSize:12,color:'var(--text-muted)' }}>Cargando…</div>}
+          {filas && (
+            <>
+              <div style={{ display:'grid',gridTemplateColumns:'repeat(2,1fr)',gap:8,marginBottom:14 }}>
+                {caja('Meses que cargó disponibilidad', conDisp.length, conDisp.length ? conDisp.map(f => MESES_NOMBRES[f.mes - 1].slice(0, 3)).reverse().join(' · ') : 'Todavía no cargó', '#378ADD')}
+                {caja('Meses con guardias', conGuardias.length, `${totalG} guardias · ${fmt(totalG * HORAS_TURNO)} hs en total`, '#c8a84b')}
+                {caja('Promedio mensual de guardias', fmt(promG), 'por mes con guardias', '#1D9E75')}
+                {caja('Promedio mensual de horas', fmt(promG * HORAS_TURNO) + ' hs', `${HORAS_TURNO} hs por guardia`, '#D85A30')}
+              </div>
+              {filas.length === 0 ? (
+                <div style={{ fontSize:12,color:'var(--text-hint)',fontStyle:'italic' }}>Todavía no hay guardias ni disponibilidad cargadas para este efectivo.</div>
+              ) : (
+                <table style={{ width:'100%',borderCollapse:'collapse',fontSize:12 }}>
+                  <thead>
+                    <tr style={{ color:'var(--text-muted)',fontSize:10,textAlign:'center' }}>
+                      <th style={{ textAlign:'left',padding:'6px 4px',fontWeight:500,background:'transparent' }}>Mes</th>
+                      <th style={{ padding:'6px 4px',fontWeight:500,textAlign:'center',background:'transparent' }}>Disponibilidad (días)</th>
+                      <th style={{ padding:'6px 4px',fontWeight:500,textAlign:'center',background:'transparent' }}>Guardias</th>
+                      <th style={{ padding:'6px 4px',fontWeight:500,textAlign:'center',background:'transparent' }}>Horas</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filas.map(f => (
+                      <tr key={f.anio * 100 + f.mes} style={{ borderTop:'0.5px solid rgba(255,255,255,0.06)',textAlign:'center' }}>
+                        <td style={{ textAlign:'left',padding:'7px 4px' }}>{MESES_NOMBRES[f.mes - 1]} {f.anio}</td>
+                        <td style={{ padding:'7px 4px',color: f.dias.size ? '#378ADD' : 'var(--text-hint)' }}>{f.dias.size || '—'}</td>
+                        <td style={{ padding:'7px 4px',color: f.guardias ? '#c8a84b' : 'var(--text-hint)' }}>{f.guardias || '—'}</td>
+                        <td style={{ padding:'7px 4px',color: f.guardias ? '#c8a84b' : 'var(--text-hint)' }}>{f.guardias ? fmt(f.guardias * HORAS_TURNO) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <div style={{ fontSize:10,color:'var(--text-hint)',marginTop:12,lineHeight:1.5 }}>
+                Las horas son guardias × {HORAS_TURNO} hs. El promedio se calcula sobre los meses en que tiene guardias asignadas. Se actualiza solo cada 30 segundos{hora ? ` (última lectura: ${hora})` : ''}.
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function ModalPersonal({ datos, onClose, onGuardar, onEliminar, guardando, msg }) {
   const [form, setForm] = useState({ ...datos, lugar: datos.lugar || APP_LUGAR })
   const esNuevo = !datos.id
@@ -624,6 +727,7 @@ export default function AdminApp() {
   const [msgGen, setMsgGen] = useState(null)
   const [modalTurno, setModalTurno] = useState(null)
   const [modalPersonal, setModalPersonal] = useState(null)
+  const [estadEf, setEstadEf] = useState(null)
   const [guardandoPersonal, setGuardandoPersonal] = useState(false)
   const [msgPersonal, setMsgPersonal] = useState(null)
   const [efDetalle, setEfectivoDetalle] = useState(null)
@@ -3566,6 +3670,7 @@ export default function AdminApp() {
         </div>
       )}
 
+      {estadEf && <EstadisticaEfectivo ef={estadEf} onClose={() => setEstadEf(null)} />}
       {modalPersonal && <ModalPersonal datos={modalPersonal} onClose={() => { setModalPersonal(null); setMsgPersonal(null) }} onGuardar={handleGuardarPersonal} onEliminar={handleEliminarPersonal} guardando={guardandoPersonal} msg={msgPersonal} />}
 
       {/* Disponibilidad fuera de término (HIGA, UPA y MODULAR — ver botón
@@ -4189,6 +4294,7 @@ export default function AdminApp() {
                     </div>
                     <div style={{ fontSize:10,color:'var(--text-muted)',marginTop:2 }}>Leg. {e.legajo} · {e.jerarquia || e.tipo}</div>
                   </div>
+                  <button title="Ver estadística: meses que cargó, guardias y horas por mes, promedio" onClick={ev => { ev.stopPropagation(); setEstadEf({ ...e }) }} style={{ width:30,height:30,borderRadius:'50%',border:'0.5px solid rgba(200,168,75,0.35)',background:'rgba(200,168,75,0.1)',cursor:'pointer',fontSize:14,flexShrink:0,padding:0,lineHeight:1 }}>📊</button>
                   <div style={{ textAlign:'right',flexShrink:0 }}>
                     <div style={{ fontSize:18,fontWeight:500,color,lineHeight:1 }}>{hs}</div>
                     <div style={{ fontSize:9,color:COLOR_APP }}>{APP_LUGAR}</div>
