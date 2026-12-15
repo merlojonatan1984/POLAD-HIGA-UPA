@@ -24,7 +24,7 @@ function _detectLugar() {
 const APP_LUGAR = _detectLugar()
 // Recordatorio de disponibilidad (botón "Recordar por WhatsApp" en Disponibilidad).
 // Para cambiar el día/horario límite, se edita SOLO esta línea.
-const RECORDATORIO_LIMITE = 'mañana domingo 15 de noviembre, de 08:00 a 11:00 hs'
+const RECORDATORIO_LIMITE = 'hoy martes 15 de diciembre, de 08:00 a 11:00 hs'
 const SECTORES_POR_LUGAR = {
   'HIGA': ['Salud Mental', 'Giratoria', 'Llaves', 'Guardia', 'Estacionamiento', 'Rondin Externo'],
   'UPA': ['UPA'],
