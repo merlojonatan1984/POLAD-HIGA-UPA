@@ -23,20 +23,24 @@ export default async function handler(req, res) {
     return q
   }
   const PAG = 1000
-  const r1 = await armar().range(0, PAG - 1)
+  const r1 = await armar().order('id', { ascending: true }).range(0, PAG - 1)
   if (r1.error) return res.status(500).json({ error: r1.error.message })
   let filas = r1.data || []
   if (filas.length === PAG) {
-    const todas = []
-    let desde = 0, fallo = false
+    // Hay más de una página: se lee todo con orden estable por id. Si CUALQUIER página falla (o se alcanza el tope de seguridad) se devuelve
+    // un ERROR, nunca la información incompleta como si fuera exitosa: quien la pidió debe detener su operación sin guardar nada.
+    const todas = [...filas]
+    let desde = PAG, fallo = null, completo = false
     while (desde < 200000) {
       const rr = await armar().order('id', { ascending: true }).range(desde, desde + PAG - 1)
-      if (rr.error) { fallo = true; break }
+      if (rr.error) { fallo = rr.error.message || 'error de lectura'; break }
       todas.push(...(rr.data || []))
-      if ((rr.data || []).length < PAG) break
+      if ((rr.data || []).length < PAG) { completo = true; break }
       desde += PAG
     }
-    if (!fallo) filas = todas
+    if (fallo) return res.status(502).json({ error: 'Lectura incompleta de la disponibilidad (falló una página posterior a las primeras 1.000 filas): ' + fallo + '. No se devolvió información parcial.' })
+    if (!completo) return res.status(502).json({ error: 'La disponibilidad supera el límite de lectura de seguridad. No se devolvió información parcial.' })
+    filas = todas
   }
   return res.status(200).json({ data: filas })
 }
