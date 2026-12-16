@@ -47,7 +47,11 @@ const TABLAS_PERMITIDAS = new Set([
   'disponibilidad',
 ])
 
-const OPERACIONES_PERMITIDAS = new Set(['select', 'insert', 'update', 'delete'])
+const OPERACIONES_PERMITIDAS = new Set(['select', 'insert', 'update', 'delete', 'rpc'])
+
+// Funciones SQL que este panel puede llamar (lista cerrada). La función es TRANSACCIONAL: guarda los objetivos de cantidad fija
+// todos juntos o ninguno (ver SQL/cantidad_fija_instalacion.sql). Solo se llama con sesión de administrador válida.
+const FUNCIONES_PERMITIDAS = new Set(['polad_aplicar_ajustes_objetivo', 'polad_intercambiar_turnos'])
 
 // Mismo esquema de token que arma pages/api/auth-login.js:
 // "<legajo>:<vence-timestamp-ms>:<firma-hmac-sha256-hex>"
@@ -84,6 +88,23 @@ export default async function handler(req, res) {
 
   const sesion = verificarToken(token)
   if (!sesion) return res.status(401).json({ error: 'Sesión inválida o vencida. Volvé a entrar.' })
+
+  if (op === 'rpc') {
+    const { fn, args } = req.body || {}
+    if (typeof fn !== 'string' || !FUNCIONES_PERMITIDAS.has(fn)) return res.status(400).json({ error: 'Función no permitida.' })
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return res.status(400).json({ error: 'Argumentos inválidos.' })
+    try {
+      const { data, error } = await supabaseAdmin.rpc(fn, args)
+      if (error) {
+        console.error('[admin-db] Error de Supabase (rpc):', error)
+        return res.status(400).json({ error: error.message, code: error.code || null })
+      }
+      return res.status(200).json({ data })
+    } catch (err) {
+      console.error('[admin-db] Error (rpc):', err)
+      return res.status(500).json({ error: 'Error de conexión con la base.' })
+    }
+  }
 
   if (typeof tabla !== 'string' || !TABLAS_PERMITIDAS.has(tabla)) {
     return res.status(400).json({ error: 'Tabla no permitida.' })
@@ -122,16 +143,22 @@ export default async function handler(req, res) {
       if (filas.length === PAG && tope > PAG) {
         // Hay más de una página: se vuelve a leer completo, con orden estable (por id) para no repetir ni saltear filas.
         const todas = []
-        let desde = 0, fallo = false
+        let desde = 0, fallo = null
         while (todas.length < tope) {
           const hasta = Math.min(desde + PAG, tope) - 1
           const rr = await base().order('id', { ascending: true }).range(desde, hasta)
-          if (rr.error) { fallo = true; break }
+          if (rr.error) { fallo = rr.error.message || 'error de lectura'; break }
           todas.push(...(rr.data || []))
           if ((rr.data || []).length < hasta - desde + 1) break
           desde += PAG
         }
-        if (!fallo) filas = todas
+        // Si falla una página posterior a las primeras 1.000 filas NO se devuelve la primera página como si fuera todo: se informa el error
+        // y la operación que la pidió debe detenerse sin guardar nada basado en información incompleta.
+        if (fallo) {
+          console.error('[admin-db] Lectura incompleta:', fallo)
+          return res.status(502).json({ error: 'Lectura incompleta (falló una página posterior a las primeras 1.000 filas): ' + fallo + '. No se devolvió información parcial.' })
+        }
+        filas = todas
       }
       return res.status(200).json({ data: filas })
     }
