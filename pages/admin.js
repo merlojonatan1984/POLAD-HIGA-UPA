@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/router'
 // Paso 6b (seguridad): antes esto importaba lib/supabase (cliente que
 // habla DIRECTO con la base usando la clave pública/anon, visible en el
@@ -51,34 +51,241 @@ function rangoTurnoGlobal(dia, turno, lugar) {
 function seSuperponenGlobal(a, b) { return a[0] < b[1] && b[0] < a[1] }
 // Normaliza un legajo para comparar entre tablas sin que un espacio de más o una
 // diferencia de mayúsculas/minúsculas rompa la comparación (p.ej. "340741 " vs "340741").
-function normLegajo(x) { return x === null || x === undefined ? '' : String(x).trim().toUpperCase() }
-// Busca si el legajo ya tiene, en OTRO lugar, un turno que se superponga en horario real
-// con el turno candidato. idExcluir sirve para no comparar un turno contra sí mismo al editar.
-async function buscarCruceOtroLugar(legajo, dia, turno, lugarPropio, mes, anio, idExcluir) {
+// Normalización ÚNICA de legajos (idéntica a polad_norm_legajo() de la base): quita TODO espacio, tabulación, salto de línea y carácter
+// invisible (espacio sin separación, ancho cero, marca de orden de bytes, etc.) y pasa a mayúsculas.
+function normLegajo(x) { return x === null || x === undefined ? '' : String(x).replace(/[\s\u0000-\u001F\u007F\u00A0\u1680\u180E\u2000-\u200F\u2028\u2029\u202F\u205F\u2060\uFEFF]/g, '').toUpperCase() }
+// ── Cantidad fija ORDINARIA (solo HIGA) ──
+// Dos modalidades dentro de «Cantidad fija» (columna `modalidad` de efectivo_objetivo_fijo):
+//  · 'especial'  : la de siempre (prioridad, excepción de descanso). Es el valor de todo lo ya guardado.
+//  · 'ordinaria' : objetivo mensual permanente, SIN prioridad, SIN excepciones de descanso, sin obligación de completar.
+// La ordinaria solo se aplica en HIGA y desde FIJA_ORD_DESDE (antes de esa fecha se ignora: el objetivo sigue siendo el del mes anterior).
+const FIJA_ORD_DESDE = { anio: 2027, mes: 1 }
+function esFijaOrdinaria(r) { return !!r && r.modalidad === 'ordinaria' }
+// Máximo de guardias de un efectivo en el destino en el mes: tope de 180 hs / horas por guardia (HIGA y UPA 12 hs → 15; MODULAR 8 hs → 22).
+const MAX_OBJETIVO = APP_LUGAR === 'MODULAR' ? Math.floor(180 / 8) : Math.floor(180 / 12)   // HIGA 15, UPA 15, MODULAR 22
+function fijaOrdinariaVigente(mes, anio) {
+  return (Number(anio) > FIJA_ORD_DESDE.anio || (Number(anio) === FIJA_ORD_DESDE.anio && Number(mes) >= FIJA_ORD_DESDE.mes))
+}
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+// REGLAS DEFINITIVAS DE DESCANSO Y CADENAS DE SERVICIO (desde enero 2027 inclusive)
+//  · Entre destinos DIFERENTES se puede pasar de una guardia a otra sin descanso (salvo el máximo de servicio consecutivo).
+//  · Dentro del MISMO destino se mantienen las 12 hs de descanso (salvo excepciones especiales autorizadas).
+//  · Nunca dos guardias superpuestas en horario real (si una termina justo cuando empieza la otra, no hay superposición).
+//  · Máximo ABSOLUTO de 24 hs consecutivas sumando HIGA + UPA + MODULAR (vale para TODOS, incluso especiales/24hs/dobles).
+//  · Después de 24 hs consecutivas, 12 hs de descanso obligatorio antes de cualquier guardia en cualquier destino.
+//  · Se calculan las cadenas COMPLETAS (guardias anteriores, posteriores, de esta misma operación, mes anterior/siguiente y
+//    cambio de año), no pares de guardias.
+// Horario de MODULAR unificado en una sola función (rangoTurnoGlobal): mañana 08-16, tarde 16-24, noche 24-08 (el fin de la
+// tarde y el comienzo de la noche coinciden exactamente en el minuto 24:00: sin minuto ficticio de descanso ni de superposición).
+// Antes de enero 2027 todo esto se ignora y el sistema se comporta como siempre.
+// ══════════════════════════════════════════════════════════════════════════════════════════════
+const REGLAS_DEF_DESDE = { anio: 2027, mes: 1 }
+function reglasDefinitivasVigentes(mes, anio) {
+  return Number(anio) > REGLAS_DEF_DESDE.anio || (Number(anio) === REGLAS_DEF_DESDE.anio && Number(mes) >= REGLAS_DEF_DESDE.mes)
+}
+const MAX_CADENA_MIN = 24 * 60
+const DESCANSO_POST_CADENA_MIN = 12 * 60
+const DESCANSO_MISMO_DESTINO_MIN = 12 * 60
+// intervalos: [{ s, e, lugar }] en minutos absolutos. Devuelve un Map clave -> cantidad con las violaciones que existen en esa lista
+// (se cuentan repeticiones: dos violaciones idénticas son dos). Mismo criterio que polad_violaciones() de la base.
+function violacionesDeReglas(intervalos) {
+  const v = new Map()
+  const add = k => v.set(k, (v.get(k) || 0) + 1)
+  const L = [...intervalos].sort((a, b) => a.s - b.s || a.e - b.e)
+  for (let i = 0; i < L.length; i++) {
+    for (let j = i + 1; j < L.length && L[j].s < L[i].e; j++) add(`sup:${L[i].s}-${L[i].e}:${L[j].s}-${L[j].e}`)
+  }
+  let i = 0
+  while (i < L.length) {
+    let fin = L[i].e, j = i + 1
+    while (j < L.length && L[j].s <= fin) { fin = Math.max(fin, L[j].e); j++ }   // contiguas (o superpuestas): una misma cadena
+    const largo = fin - L[i].s
+    if (largo > MAX_CADENA_MIN) add(`cad:${L[i].s}:${largo}`)
+    if (largo >= MAX_CADENA_MIN && j < L.length && L[j].s - fin < DESCANSO_POST_CADENA_MIN) add(`post:${fin}:${L[j].s}`)
+    i = j
+  }
+  return v
+}
+function describirViolacion(k) {
+  const [tipo, a, b] = k.split(':')
+  if (tipo === 'sup') return 'se superpondría en horario real con otra guardia suya'
+  if (tipo === 'cad') return `formaría una cadena de ${Math.round(Number(b) / 60)} hs seguidas (el máximo es 24 hs sumando los tres destinos)`
+  return 'no respetaría las 12 hs de descanso obligatorio después de 24 hs seguidas'
+}
+function tipoViolacion(k) { const t = k.split(':')[0]; return t === 'sup' ? 'superposicion' : t === 'cad' ? 'cadena' : 'descanso_post' }
+// ¿Se puede agregar `candidatos` a `existentes` sin crear NINGUNA violación nueva? (lo ya existente no se juzga)
+function reglaAbsolutaOk(existentes, candidatos) {
+  const antes = violacionesDeReglas(existentes)
+  const despues = violacionesDeReglas([...existentes, ...candidatos])
+  for (const [k, n] of despues) if (n > (antes.get(k) || 0)) return { ok: false, motivo: describirViolacion(k), tipo: tipoViolacion(k) }
+  return { ok: true }
+}
+// Tope ABSOLUTO de 180 hs por mes sumando los tres destinos (HIGA y UPA 12 hs por guardia, MODULAR 8 hs). Vale para todas las modalidades.
+const HORAS_TOPE_MES = 180
+function horasDeLugarG(lugar) { return lugar === 'MODULAR' ? 8 : 12 }
+function horasMesDePersona(ventana, legajo, idExcluir) {
+  const k = normLegajo(legajo); let h = 0
+  ;(ventana.act || []).forEach(o => {
+    if (normLegajo(o.legajo) !== k) return
+    if (idExcluir != null && o.id === idExcluir) return
+    h += horasDeLugarG(lugarDeSectorGlobal(o.sector))
+  })
+  return h
+}
+function motivoTope(horasActuales, horasCandidata) {
+  return `superaría el tope de ${HORAS_TOPE_MES} hs mensuales sumando los tres destinos (tiene ${horasActuales} hs y esta guardia suma ${horasCandidata} hs)`
+}
+
+// Mismo destino (solo HIGA/UPA, turnos de 12 hs): 12 hs entre el fin de una guardia y el inicio de la siguiente. margen=0 en las excepciones.
+function descansoMismoDestinoOk(existentes, candidatos, lugar, margen) {
+  if (lugar === 'MODULAR') return { ok: true }
+  const viol = lista => {
+    const mismo = lista.filter(x => x.lugar === lugar).sort((a, b) => a.s - b.s)
+    const out = new Map()
+    for (let i = 1; i < mismo.length; i++) { const gap = mismo[i].s - mismo[i - 1].e; if (gap >= 0 && gap < margen) { const k = `mis:${mismo[i - 1].e}:${mismo[i].s}`; out.set(k, (out.get(k) || 0) + 1) } }
+    return out
+  }
+  const antes = viol(existentes), despues = viol([...existentes, ...candidatos])
+  for (const [k, n] of despues) if (n > (antes.get(k) || 0)) return { ok: false, motivo: `quedaría a menos de ${Math.round(margen / 60)} hs de descanso respecto de otra guardia suya en ${lugar}`, tipo: 'descanso_mismo' }
+  return { ok: true }
+}
+// Lee (con control de error) las guardias de los TRES destinos del mes anterior, del mes y del siguiente. Una lectura fallida NUNCA
+// se interpreta como "no hay guardias": devuelve { error } y quien la llama debe detenerse sin guardar nada.
+async function leerTurnosVentana(mes, anio) {
+  const m = Number(mes), a = Number(anio)
+  const ant = m === 1 ? { mes: 12, anio: a - 1 } : { mes: m - 1, anio: a }
+  const sig = m === 12 ? { mes: 1, anio: a + 1 } : { mes: m + 1, anio: a }
+  const q = (mm, aa) => supabase.from('turnos').select('id, legajo, dia, turno, sector').eq('mes', mm).eq('anio', aa).limit(10000)
+  const [rAnt, rAct, rSig] = await Promise.all([q(ant.mes, ant.anio), q(m, a), q(sig.mes, sig.anio)])
+  const e = [rAnt, rAct, rSig].find(r => r && r.error)
+  if (e) return { error: e.error.message || String(e.error) }
+  const diasAnt = new Date(ant.anio, ant.mes, 0).getDate(), diasAct = new Date(a, m, 0).getDate()
+  return { ant: rAnt.data || [], act: rAct.data || [], sig: rSig.data || [], desfaseAnt: -diasAnt, desfaseSig: diasAct }
+}
+// Intervalos de UNA persona (por legajo normalizado) en la ventana de tres meses, con id para poder excluir una guardia que se está editando.
+function intervalosDePersona(ventana, legajo, idExcluir) {
+  const k = normLegajo(legajo), out = []
+  const meter = (rows, desfase) => (rows || []).forEach(o => {
+    if (normLegajo(o.legajo) !== k) return
+    if (idExcluir != null && o.id === idExcluir) return
+    const lug = lugarDeSectorGlobal(o.sector)
+    const r = rangoTurnoGlobal(parseInt(o.dia) + desfase, o.turno, lug)
+    out.push({ s: r[0], e: r[1], lugar: lug, id: o.id, dia: parseInt(o.dia) + desfase })   // dia = fecha de PLANILLA (la noche de MODULAR 24:00–08:00 pertenece a la fecha en que empieza)
+  })
+  meter(ventana.ant, ventana.desfaseAnt); meter(ventana.act, 0); meter(ventana.sig, ventana.desfaseSig)
+  return out
+}
+function textoCruce(c) {
+  if (c.errorLectura) return `no se pudo leer la base para validar la guardia (${c.errorLectura}). No se guardó nada`
+  if (c.motivo) return `esta guardia ${c.motivo}`
+  return `ya tiene un turno "${c.turno}" en ${c.lugar} el día ${c.dia} (${c.sector}), que se superpone en horario real con este turno`
+}
+// ═════ VIGÍA ENTRE DESTINOS ═════
+// Mira SIEMPRE los tres destinos (por legajo normalizado, mes anterior / actual / siguiente) y distingue:
+//  · coincidencias COMPATIBLES (mismo día en otro destino, sin superposición ni exceso): solo se AVISA, nunca bloquea;
+//  · INCOMPATIBLES: superposición, más de 24 hs seguidas, falta de las 12 hs de descanso posteriores a 24 hs, tope de 180 hs: se BLOQUEA.
+function hhmmG(min, esFin) {
+  const m = ((min % MIN_DIA_G) + MIN_DIA_G) % MIN_DIA_G
+  if (esFin && m === 0) return '24:00'
+  return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0')
+}
+function textoHorarioG(iv) { return `${iv.lugar} ${(iv.lugar === 'MODULAR' && iv.s % MIN_DIA_G === 0) ? '24:00' : hhmmG(iv.s, false)} a ${hhmmG(iv.e, true)}` }
+// Cadena (guardias pegadas o superpuestas) que contiene a `cand` dentro de `lista` (que ya debe incluir a cand). Devuelve { ini, fin, horas }.
+function cadenaQueContiene(lista, cand) {
+  const L = [...lista].sort((a, b) => a.s - b.s || a.e - b.e)
+  let i = 0
+  while (i < L.length) {
+    let ini = L[i].s, fin = L[i].e, j = i + 1, contiene = (L[i] === cand)
+    while (j < L.length && L[j].s <= fin) { fin = Math.max(fin, L[j].e); if (L[j] === cand) contiene = true; j++ }
+    if (contiene) return { ini, fin, horas: (fin - ini) / 60 }
+    i = j
+  }
+  return { ini: cand.s, fin: cand.e, horas: (cand.e - cand.s) / 60 }
+}
+// Aviso informativo para una guardia candidata VÁLIDA que coincide en fecha (o queda pegada) con guardias de la misma persona en OTROS destinos.
+// propios: intervalos de la persona (sin la guardia que se está evaluando). Devuelve null si no hay coincidencia.
+// CRITERIO ÚNICO de coincidencia del vigía (lo usan el aviso automático y el informe «Revisar cruces», así que no pueden discrepar ni depender del orden):
+// cada guardia se asocia con las FECHAS que le corresponden = su fecha de planilla (la noche de MODULAR 24:00–08:00 es de la fecha en que empieza) y cada día
+// calendario que toca en horario real (una noche de 20:00 a 08:00 toca la fecha en que empieza y la siguiente). Dos guardias de DISTINTO destino coinciden
+// si comparten alguna fecha. La numeración es absoluta dentro de la ventana de tres meses (mes anterior, actual y siguiente; también en cambios de año).
+function fechasVigiaG(iv) {
+  const out = new Set()
+  if (iv.dia != null) out.add(iv.dia)
+  for (let k = Math.floor(iv.s / MIN_DIA_G) + 1; k <= Math.floor((iv.e - 1) / MIN_DIA_G) + 1; k++) out.add(k)
+  return out
+}
+function coincidenVigiaG(a, b) {
+  if (a.lugar === b.lugar) return false
+  const fb = fechasVigiaG(b)
+  for (const f of fechasVigiaG(a)) if (fb.has(f)) return true
+  return false
+}
+function vigiaAvisoPara(propios, cand, dia) {
+  const candV = { s: cand.s, e: cand.e, lugar: cand.lugar, dia }
+  const otros = propios.filter(o => !(o.s < cand.e && cand.s < o.e) && coincidenVigiaG(o, candV))
+  if (!otros.length) return null
+  const c = { s: cand.s, e: cand.e, lugar: cand.lugar }
+  const cadena = cadenaQueContiene([...propios, c], c)
+  const lugares = [...new Set(otros.map(o => o.lugar))]
+  const contiguo = otros.some(o => o.e === c.s || o.s === c.e || (cadena.fin - cadena.ini) / 60 > (c.e - c.s) / 60)
+  let texto = `AVISO: Este efectivo también presta servicio en ${lugares.join(' y ')} durante esta fecha (${otros.map(textoHorarioG).join('; ')}). ${otros.length > 1 ? 'Todas las guardias son compatibles.' : 'Ambas guardias son compatibles.'}`
+  if (contiguo) texto += ` Total de servicio consecutivo: ${cadena.horas} horas.`
+  else {
+    const gaps = otros.map(o => (o.e <= c.s ? c.s - o.e : o.s - c.e) / 60).filter(g => g > 0)
+    if (gaps.length) texto += ` Entre ambas hay ${Math.min(...gaps)} horas de descanso.`
+  }
+  return { texto, lugares, otros: otros.map(o => ({ lugar: o.lugar, s: o.s, e: o.e })), horasSeguidas: cadena.horas, contiguo }
+}
+// Busca si el legajo ya tiene, en OTRO lugar, un turno que se superponga en horario real con el turno candidato y, desde enero 2027, si la
+// guardia viola las reglas definitivas (cadena máxima de 24 hs, 12 hs posteriores a 24 hs, 180 hs mensuales). idExcluir sirve para no
+// comparar un turno contra sí mismo. Si opts.avisos es un arreglo, se agregan ahí los avisos informativos (coincidencias compatibles).
+async function buscarCruceOtroLugar(legajo, dia, turno, lugarPropio, mes, anio, idExcluir, opts = {}) {
   if (!legajo) return null
-  const { data: todos } = await supabase
-    .from('turnos').select('id, dia, turno, sector, legajo')
-    .eq('mes', mes).eq('anio', anio).limit(10000)
-  const otros = (todos || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo))
+  const vent = await leerTurnosVentana(mes, anio)
+  if (vent.error) return { errorLectura: vent.error }
+  const propios = intervalosDePersona(vent, legajo, idExcluir)
   const rangoCand = rangoTurnoGlobal(dia, turno, lugarPropio)
-  for (const o of (otros || [])) {
-    if (idExcluir && o.id === idExcluir) continue
-    const lugarO = lugarDeSectorGlobal(o.sector)
-    if (lugarO === lugarPropio) continue
-    const rangoO = rangoTurnoGlobal(parseInt(o.dia), o.turno, lugarO)
-    if (seSuperponenGlobal(rangoCand, rangoO)) return { dia: o.dia, turno: o.turno, sector: o.sector, lugar: lugarO }
+  for (const o of propios) {
+    if (o.lugar === lugarPropio) continue
+    if (seSuperponenGlobal(rangoCand, [o.s, o.e])) {
+      const fila = (vent.act || []).find(x => x.id === o.id) || (vent.ant || []).find(x => x.id === o.id) || (vent.sig || []).find(x => x.id === o.id) || {}
+      return { dia: fila.dia, turno: fila.turno, sector: fila.sector, lugar: o.lugar, tipo: 'superposicion' }
+    }
+  }
+  if (reglasDefinitivasVigentes(mes, anio)) {
+    const cand = [{ s: rangoCand[0], e: rangoCand[1], lugar: lugarPropio }]
+    const r = reglaAbsolutaOk(propios, cand)
+    if (!r.ok) return { motivo: r.motivo, tipo: r.tipo }
+    // Tope absoluto de 180 hs mensuales sumando los tres destinos (sin excepciones)
+    const hs = horasMesDePersona(vent, legajo, idExcluir), hc = horasDeLugarG(lugarPropio)
+    if (hs + hc > HORAS_TOPE_MES) return { motivo: motivoTope(hs, hc), tipo: 'tope', horasMes: hs }
+    // Mismo destino: 12 hs de descanso, salvo que el efectivo tenga una excepción autorizada (24 hs, doble turno o cantidad fija especial).
+    if (!opts.excepcionMismoDestino) {
+      const r2 = descansoMismoDestinoOk(propios, cand, lugarPropio, DESCANSO_MISMO_DESTINO_MIN)
+      if (!r2.ok) return { motivo: r2.motivo, tipo: r2.tipo }
+    }
+    if (Array.isArray(opts.avisos)) {
+      const av = vigiaAvisoPara(propios, cand[0], dia)
+      if (av) opts.avisos.push({ legajo, dia, turno, lugar: lugarPropio, ...av })
+    }
   }
   return null
 }
-// Última barrera antes de GUARDAR: quita de `nuevos` (en el mismo arreglo) toda guardia que se superponga en horario real
-// con otra guardia de la misma persona en OTRO lugar, aunque se haya cargado un segundo antes desde otro sitio.
-// Devuelve la lista de las bloqueadas, para avisarlas.
+// Última barrera antes de GUARDAR (todas las vías automáticas): quita de `nuevos` (en el mismo arreglo) toda guardia que se superponga en
+// horario real con otra del mismo efectivo en OTRO lugar y, desde enero 2027, toda la que viole las reglas definitivas
+// (cadenas de más de 24 hs, 12 hs posteriores a 24 hs, tope de 180 hs mensuales), calculando las cadenas COMPLETAS con lo ya guardado en
+// los tres destinos, el mes anterior y el siguiente y lo nuevo de esta misma operación. Devuelve la lista de bloqueadas (con motivo y tipo)
+// y, en la propiedad `vigia.avisos`, las coincidencias COMPATIBLES con otros destinos (para un resumen único al final).
+// Si la lectura falla LANZA un error (hay que detener todo sin guardar): nunca se toma como "no hay guardias".
 async function quitarCrucesAntesDeGuardar(nuevos, mes, anio) {
-  if (!nuevos || nuevos.length === 0) return []
-  const { data: todos } = await supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', mes).eq('anio', anio).limit(10000)
+  const sinNada = Object.assign([], { vigia: { avisos: [] } })
+  if (!nuevos || nuevos.length === 0) return sinNada
+  const vent = await leerTurnosVentana(mes, anio)
+  if (vent.error) throw new Error('No se pudieron leer las guardias para validar (' + vent.error + ')')
   const porPersona = {}
-  ;(todos || []).forEach(o => { const k = normLegajo(o.legajo); (porPersona[k] = porPersona[k] || []).push(o) })
+  ;(vent.act || []).forEach(o => { const k = normLegajo(o.legajo); (porPersona[k] = porPersona[k] || []).push(o) })
   const bloqueadas = []
+  const avisos = []
   for (let i = nuevos.length - 1; i >= 0; i--) {
     const n = nuevos[i]
     const ln = lugarDeSectorGlobal(n.sector)
@@ -87,13 +294,144 @@ async function quitarCrucesAntesDeGuardar(nuevos, mes, anio) {
       const lo = lugarDeSectorGlobal(o.sector)
       if (lo === ln) continue
       if (seSuperponenGlobal(rn, rangoTurnoGlobal(parseInt(o.dia), o.turno, lo))) {
-        bloqueadas.push({ legajo: n.legajo, dia: parseInt(n.dia), turno: n.turno, lugar: ln, diaO: o.dia, turnoO: o.turno, lugarO: lo })
+        bloqueadas.push({ legajo: n.legajo, dia: parseInt(n.dia), turno: n.turno, lugar: ln, diaO: o.dia, turnoO: o.turno, lugarO: lo, tipo: 'superposicion', motivo: 'se superpone en horario real con una guardia suya en otro lugar' })
         nuevos.splice(i, 1)
         break
       }
     }
   }
-  return bloqueadas.reverse()
+  if (reglasDefinitivasVigentes(mes, anio)) {
+    const lineaDe = {}   // legajo normalizado -> intervalos aceptados (lo existente + lo nuevo ya aceptado)
+    const horasDe = {}   // legajo normalizado -> horas del mes (existentes + nuevas ya aceptadas)
+    const orden = nuevos.map((g, idx) => ({ g, idx })).sort((x, y) => parseInt(x.g.dia) - parseInt(y.g.dia) || String(x.g.turno).localeCompare(String(y.g.turno)))
+    const rechazar = new Set()
+    for (const { g, idx } of orden) {
+      const k = normLegajo(g.legajo)
+      if (!lineaDe[k]) { lineaDe[k] = intervalosDePersona(vent, g.legajo); horasDe[k] = horasMesDePersona(vent, g.legajo) }
+      const ln = lugarDeSectorGlobal(g.sector), r = rangoTurnoGlobal(parseInt(g.dia), g.turno, ln)
+      const cand = { s: r[0], e: r[1], lugar: ln, dia: parseInt(g.dia) }
+      const res = reglaAbsolutaOk(lineaDe[k], [cand])
+      const hc = horasDeLugarG(ln)
+      if (!res.ok) { rechazar.add(idx); bloqueadas.push({ legajo: g.legajo, dia: parseInt(g.dia), turno: g.turno, lugar: ln, diaO: null, turnoO: null, lugarO: null, tipo: res.tipo, motivo: res.motivo }) }
+      else if (horasDe[k] + hc > HORAS_TOPE_MES) { rechazar.add(idx); bloqueadas.push({ legajo: g.legajo, dia: parseInt(g.dia), turno: g.turno, lugar: ln, diaO: null, turnoO: null, lugarO: null, tipo: 'tope', horasMes: horasDe[k], motivo: motivoTope(horasDe[k], hc) }) }
+      else {
+        const av = vigiaAvisoPara(lineaDe[k], cand, parseInt(g.dia))
+        if (av) avisos.push({ legajo: g.legajo, dia: parseInt(g.dia), turno: g.turno, lugar: ln, ...av })
+        lineaDe[k].push(cand); horasDe[k] += hc
+      }
+    }
+    for (let i = nuevos.length - 1; i >= 0; i--) if (rechazar.has(i)) nuevos.splice(i, 1)
+  }
+  bloqueadas.reverse()
+  bloqueadas.vigia = { avisos }
+  return bloqueadas
+}
+// Texto único para el final de una operación masiva: coincidencias compatibles y bloqueos, sin repetir avisos idénticos.
+function resumenVigia(bloqueadas, nombreDe, opts = {}) {
+  const partes = []
+  const nom = leg => (nombreDe ? nombreDe(leg) : leg)
+  const bl = bloqueadas || []
+  const avisos = ((bl.vigia && bl.vigia.avisos) || [])
+  if (avisos.length) {
+    const vistos = new Set(), uniq = []
+    avisos.forEach(a => { const k = a.legajo + '|' + a.dia + '|' + a.lugares.join(','); if (!vistos.has(k)) { vistos.add(k); uniq.push(a) } })
+    partes.push(`👁 Vigía entre destinos — ${uniq.length} coincidencia(s) COMPATIBLE(S) con guardias en otros destinos (no bloquean; detalle en «Informe del vigía»):\n` +
+      uniq.slice(0, 8).map(a => `   • ${nom(a.legajo)} (${normLegajo(a.legajo)}) — día ${a.dia}: ${a.lugar} + ${a.lugares.join(' y ')}${a.contiguo ? `, ${a.horasSeguidas} hs seguidas` : ' con descanso entre ambas'}`).join('\n') +
+      (uniq.length > 8 ? `\n   … y ${uniq.length - 8} más.` : ''))
+  }
+  if (bl.length && !opts.soloAvisos) {
+    const por = {}; bl.forEach(b => { const t = b.tipo || 'otro'; por[t] = (por[t] || 0) + 1 })
+    const et = { superposicion: 'superposición', cadena: 'más de 24 hs seguidas', descanso_post: 'falta de 12 hs de descanso tras 24 hs', tope: 'tope de 180 hs mensuales', otro: 'otro motivo' }
+    partes.push(`⛔ Vigía entre destinos — ${bl.length} guardia(s) BLOQUEADA(S) (${Object.entries(por).map(([t, n]) => `${n} por ${et[t] || t}`).join(', ')}):\n` +
+      bl.slice(0, 10).map(b => `   • ${nom(b.legajo)} (${normLegajo(b.legajo)}) día ${b.dia}: ${b.motivo}${b.horasMes != null ? ` — tiene ${b.horasMes} hs` : ''}`).join('\n') +
+      (bl.length > 10 ? `\n   … y ${bl.length - 10} más.` : ''))
+  }
+  return partes.join('\n\n')
+}
+// Informe completo del vigía (herramienta «Revisar cruces»): por persona y fecha, las guardias que coinciden en distintos destinos.
+// Incluye las noches que empiezan el día anterior y terminan en la fecha. Estado COMPATIBLE o INCOMPATIBLE, con motivo.
+function armarInformeVigia(ventana, nombres, mes, anio) {
+  const porPersona = {}
+  const meter = (rows, desfase) => (rows || []).forEach(o => {
+    const k = normLegajo(o.legajo); const lug = lugarDeSectorGlobal(o.sector)
+    const r = rangoTurnoGlobal(parseInt(o.dia) + desfase, o.turno, lug)
+    ;(porPersona[k] = porPersona[k] || []).push({ s: r[0], e: r[1], lugar: lug, id: o.id, dia: parseInt(o.dia) + desfase })
+  })
+  meter(ventana.ant, ventana.desfaseAnt); meter(ventana.act, 0); meter(ventana.sig, ventana.desfaseSig)
+  const diasMes = new Date(Number(anio), Number(mes), 0).getDate()
+  const filas = []
+  Object.keys(porPersona).forEach(k => {
+    const L = porPersona[k].sort((a, b) => a.s - b.s || a.e - b.e)
+    const viol = violacionesDeReglas(L)
+    const horasMes = horasMesDePersona(ventana, k)
+    for (let d = 0; d < diasMes; d++) {
+      // Cada fila es una FECHA DE PLANILLA: entran las guardias que empiezan esa fecha (aunque terminen de madrugada) y las que tocan ese día calendario.
+      const tocan = L.filter(x => fechasVigiaG(x).has(d + 1))
+      if (new Set(tocan.map(x => x.lugar)).size < 2) continue
+      const motivos = []
+      for (const [key] of viol) {
+        const [tipo, a, b] = key.split(':')
+        if (tipo === 'sup') { const [as, ae] = a.split('-').map(Number), [bs, be] = b.split('-').map(Number); if (tocan.some(x => (x.s === as && x.e === ae) || (x.s === bs && x.e === be))) motivos.push('se superponen en horario real') }
+        else if (tipo === 'cad') { const cs = Number(a), ce = cs + Number(b); if (tocan.some(x => x.s >= cs && x.e <= ce)) motivos.push(`cadena de ${Math.round(Number(b) / 60)} hs seguidas (máximo 24)`) }
+        else if (tipo === 'post') { const f = Number(a), s2 = Number(b); if (tocan.some(x => x.e === f || x.s === s2)) motivos.push('menos de 12 hs de descanso tras 24 hs seguidas') }
+      }
+      if (horasMes > HORAS_TOPE_MES) motivos.push(`${horasMes} hs en el mes (máximo ${HORAS_TOPE_MES})`)
+      const merged = cadenaQueContiene(L, tocan[0])
+      const horasSeg = Math.max(...tocan.map(x => cadenaQueContiene(L, x).horas))
+      filas.push({
+        legajo: k, nombre: nombres[k] || '', fecha: `${String(d + 1).padStart(2, '0')}/${String(mes).padStart(2, '0')}/${anio}`, dia: d + 1,
+        destinos: [...new Set(tocan.map(x => x.lugar))].join(' + '), horarios: tocan.map(textoHorarioG).join(' · '),
+        horasSeguidas: horasSeg, horasMes, estado: motivos.length ? 'INCOMPATIBLE' : 'COMPATIBLE', motivo: [...new Set(motivos)].join('; ')
+      })
+    }
+  })
+  return filas.sort((a, b) => (a.estado === b.estado ? 0 : a.estado === 'INCOMPATIBLE' ? -1 : 1) || a.nombre.localeCompare(b.nombre) || a.dia - b.dia)
+}
+// Objetivo individual VIGENTE de cada efectivo en el destino (mismo criterio que la lista de Asignación rápida): la cantidad fija ESPECIAL o ORDINARIA activa
+// REEMPLAZA a la del mes anterior; sin regla, rige la cantidad de guardias del mes anterior en el destino. Quien no tiene ni regla ni guardias el mes anterior
+// no tiene objetivo (0). Devuelve { porLegajo: {legajoNormalizado: objetivo}, especiales: Set(legajosNormalizados con cantidad fija ESPECIAL) }.
+function construirObjetivosDestino(reglas, turnosPrev, mes, anio) {
+  const fijo = {}, ord = {}, ordId = {}, esp = new Set(), prev = {}
+  ;(turnosPrev || []).forEach(t => { const k = normLegajo(t.legajo); prev[k] = (prev[k] || 0) + 1 })
+  ;(reglas || []).forEach(r => {
+    if (r.activo === false) return
+    const k = normLegajo(r.legajo)
+    if (esFijaOrdinaria(r)) { if (fijaOrdinariaVigente(mes, anio) && (ordId[k] == null || r.id > ordId[k])) { ordId[k] = r.id; ord[k] = r.cantidad } }
+    else { fijo[k] = r.cantidad; esp.add(k) }
+  })
+  const porLegajo = {}
+  new Set([...Object.keys(prev), ...Object.keys(fijo), ...Object.keys(ord)]).forEach(k => { porLegajo[k] = fijo[k] != null ? fijo[k] : (ord[k] != null ? ord[k] : prev[k]) })
+  return { porLegajo, especiales: esp }
+}
+// «Firma» de las cantidades fijas vigentes (para detectar que otra sesión las cambió).
+function firmaObjetivos(reglas) {
+  return (reglas || []).map(r => [r.id, normLegajo(r.legajo), r.cantidad, r.modalidad || 'especial', r.activo === false ? 0 : 1].join('|')).sort().join(';')
+}
+// Estado acumulado de las guardias de las personas durante UNA operación: lo ya guardado (tres destinos, mes anterior/actual/siguiente)
+// más lo que se va otorgando en la misma operación. Centraliza las reglas para que ninguna herramienta use criterios distintos.
+function crearEstadoGuardias(vent, mes, anio) {
+  const porK = {}
+  const vigentes = reglasDefinitivasVigentes(mes, anio)
+  const de = leg => { const k = normLegajo(leg); return porK[k] || (porK[k] = { iv: intervalosDePersona(vent, leg), horas: horasMesDePersona(vent, leg), nuevas: 0 }) }
+  return {
+    horas: leg => de(leg).horas,
+    // ¿Puede recibir esta guardia? Tope ABSOLUTO de 180 hs mensuales (siempre) y, desde enero 2027, superposición / 24 hs seguidas / 12 hs
+    // posteriores a 24 hs y 12 hs de descanso dentro del mismo destino (salvo excepción autorizada).
+    puede(leg, dia, turno, lugar, opts = {}) {
+      const e = de(leg), hc = horasDeLugarG(lugar)
+      if (e.horas + hc > HORAS_TOPE_MES) return { ok: false, tipo: 'tope', motivo: motivoTope(e.horas, hc) }
+      if (!vigentes) return { ok: true }
+      const r = rangoTurnoGlobal(dia, turno, lugar), cand = [{ s: r[0], e: r[1], lugar }]
+      const a = reglaAbsolutaOk(e.iv, cand)
+      if (!a.ok) return a
+      if (!opts.excepcionMismoDestino) { const b = descansoMismoDestinoOk(e.iv, cand, lugar, DESCANSO_MISMO_DESTINO_MIN); if (!b.ok) return b }
+      return { ok: true }
+    },
+    agregar(leg, dia, turno, lugar) {
+      const e = de(leg), r = rangoTurnoGlobal(dia, turno, lugar)
+      e.iv.push({ s: r[0], e: r[1], lugar, dia }); e.horas += horasDeLugarG(lugar); e.nuevas++
+    },
+  }
 }
 const SECTORES_APP = SECTORES_POR_LUGAR[APP_LUGAR] || SECTORES_POR_LUGAR['HIGA']
 const ES_MODULAR = APP_LUGAR === 'MODULAR'
@@ -759,6 +1097,7 @@ export default function AdminApp() {
   const [rapidaCargando, setRapidaCargando] = useState(false)
   const [rapidaProcesando, setRapidaProcesando] = useState(false)
   const [revisandoCruces, setRevisandoCruces] = useState(false)
+  const [informeVigia, setInformeVigia] = useState(null)   // { filas, mes, filtro } — informe del vigía entre destinos
   const [rapidaMsg, setRapidaMsg] = useState(null)
   const [rapidaNuevos, setRapidaNuevos] = useState([])
   // Tarjetas de "Sin guardias el mes anterior": cantidad + tipo de turno que
@@ -795,6 +1134,18 @@ export default function AdminApp() {
   const [objetivoModal, setObjetivoModal] = useState(true)
   const [nuevoObjetivoLeg, setNuevoObjetivoLeg] = useState('')
   const [nuevoObjetivoCantidad, setNuevoObjetivoCantidad] = useState('')
+  // Modalidad de la nueva cantidad fija (solo HIGA): 'ordinaria' por defecto. En UPA/MODULAR todo sigue como siempre.
+  const [nuevoObjetivoModalidad, setNuevoObjetivoModalidad] = useState('ordinaria')
+  // Resumen previo a guardar (nombre, legajo, cantidad anterior/nueva, diferencia, modalidad). Nada se guarda hasta confirmar.
+  const [objetivoConfirm, setObjetivoConfirm] = useState(null)
+  // Ajustes de objetivo hechos con los botones [−] [+] del panel de efectivos (solo HIGA, desde enero 2027).
+  // Viven SOLO en pantalla hasta que el administrador confirma: mientras tanto no se escribe nada en la base.
+  const [ajustesObj, setAjustesObj] = useState({})            // legajo -> nuevo objetivo (pendiente)
+  const [ajustesConfirm, setAjustesConfirm] = useState(null)  // resumen final antes del guardado conjunto
+  const [ajustesGuardando, setAjustesGuardando] = useState(false)
+  const [objetivoDuplicados, setObjetivoDuplicados] = useState([])   // reglas activas duplicadas heredadas: solo se informan
+  const objetivosFirma = useRef(null)   // «firma» de las cantidades fijas vigentes con las que se armó la lista (para detectar cambios hechos desde otra sesión)
+  const lecturasOk = useRef({ todo: true, objetivo: true, especiales: true, puesto: true, rapida: true })   // si una lectura necesaria falla, no se asigna ni se guarda nada
   // Un solo panel colapsable "Reglas especiales" con pestañas para Casos
   // especiales / Puestos fijos / Cantidad fija, en vez de 3 paneles separados
   // uno debajo del otro — mismo contenido, menos altura en pantalla.
@@ -908,6 +1259,7 @@ export default function AdminApp() {
       return next
     })
   }
+  useEffect(() => { setAjustesObj({}); setAjustesConfirm(null) }, [MES, ANIO])
   useEffect(() => {
     try {
       const saved = localStorage.getItem(`polad_recordo_${MES}_${ANIO}_${APP_LUGAR}`)
@@ -938,8 +1290,11 @@ export default function AdminApp() {
   useEffect(() => {
     if (!mounted) return
     async function cargarDispDia() {
-      const { data } = await fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&dia=${filtroDia}&lugar=${lugarDetectado}`).then(r => r.json())
-      setDispDelDia({ dia: filtroDia, data: data || [] })
+      // Si la lectura falla NO se interpreta como "nadie cargó disponibilidad": se marca el error.
+      let j = null
+      try { j = await fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&dia=${filtroDia}&lugar=${lugarDetectado}`).then(r => r.json()) } catch (e) { j = { error: String((e && e.message) || e) } }
+      if (!j || j.error || !Array.isArray(j.data)) setDispDelDia({ dia: filtroDia, data: [], error: true })
+      else setDispDelDia({ dia: filtroDia, data: j.data })
     }
     cargarDispDia()
   }, [filtroDia, mesSeleccionado, anioSeleccionado, mounted])
@@ -949,12 +1304,22 @@ export default function AdminApp() {
     const sectores = SECTORES_POR_LUGAR[L] || SECTORES_POR_LUGAR['HIGA']
     setLoading(true)
     try {
-      const [{ data: efs }, dispRes, { data: turns }, puestoFijoRes] = await Promise.all([
+      const [efsRes, dispRes, turnsRes, puestoFijoRes] = await Promise.all([
         supabase.from('efectivos').select('*').eq('es_admin', false).eq('lugar', L).order('nombre'),
         fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&lugar=${L}`).then(r => r.json()),
         supabase.from('turnos').select('*').eq('mes', MES).eq('anio', ANIO).in('sector', sectores).limit(10000),
         supabase.from('efectivo_puesto_fijo').select('*').eq('lugar', L).eq('activo', true),
       ])
+      // Si una lectura necesaria falla NO se interpreta como "no hay registros": se marca y las asignaciones quedan bloqueadas.
+      const pfFaltaTabla = !!(puestoFijoRes?.error && /does not exist|no existe|could not find the table|PGRST205|42P01/i.test((puestoFijoRes.error.message || '') + ' ' + (puestoFijoRes.error.code || '')))
+      const errorLectura = efsRes.error || turnsRes.error || (!dispRes || dispRes.error || !Array.isArray(dispRes.data) ? { message: 'disponibilidad' } : null) || (puestoFijoRes?.error && !pfFaltaTabla ? puestoFijoRes.error : null)
+      lecturasOk.current.todo = !errorLectura
+      if (errorLectura) {
+        setRapidaMsg('⛔ No se pudo leer toda la información (' + (errorLectura.message || 'error de lectura') + '). Hasta que se pueda leer, no se asigna ni se guarda nada. Tocá "Actualizar".')
+        console.error('[POLAD] Lectura incompleta:', errorLectura)
+        return
+      }
+      const efs = efsRes.data, turns = turnsRes.data
       const disp = dispRes.data
       setEfectivos(efs || [])
       // Si la tabla todavía no existe en esta base (migración no aplicada), puestoFijoRes.error
@@ -977,6 +1342,7 @@ export default function AdminApp() {
       setTurnos(turnosMap)
       setHorasAsig(hsMap)
     } catch(e) {
+      lecturasOk.current.todo = false
       console.error('[POLAD] Error al cargar datos:', e)
     } finally {
       setLoading(false)
@@ -986,7 +1352,8 @@ export default function AdminApp() {
   async function generarTurnos() {
     const L0 = lugarDetectado
     if (hayTurnos) {
-      if (!confirm(`Ya hay ${todosLosTurnos.length} guardia(s) cargadas en ${L0} para ${NOMBRE_MES}.\n\nEsto las va a BORRAR TODAS y las va a generar de nuevo desde cero. Esta acción no se puede deshacer.\n\n¿Confirmás que querés regenerar?`)) return
+      alert(`ℹ Ya hay ${todosLosTurnos.length} guardia(s) cargadas en ${L0} para ${NOMBRE_MES}.\n\nEsta herramienta ya NO borra ni regenera guardias existentes (las guardias designadas nunca se eliminan por iniciativa del sistema). Para completar lo que falta usá «Asignación rápida»; si realmente querés empezar de cero, borrá el mes a propósito con «Borrar» y generá después.`)
+      return
     }
     setGenerando(true); setMsgGen(null)
     const L = lugarDetectado
@@ -998,18 +1365,24 @@ export default function AdminApp() {
 
     // Leer disponibilidad FRESCA desde Supabase (vía endpoint con clave de servicio,
     // para no depender de posibles políticas RLS de la clave pública)
-    const { data: dispFresh } = await fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&lugar=${L}`).then(r => r.json())
+    const dispFreshRes = await fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&lugar=${L}`).then(r => r.json())
+    if (!dispFreshRes || dispFreshRes.error || !Array.isArray(dispFreshRes.data)) { setGenerando(false); alert('⛔ No se pudo leer la disponibilidad (' + ((dispFreshRes && dispFreshRes.error) || 'sin datos') + '). No se generó nada.'); return }
+    const dispFresh = dispFreshRes.data
 
     // Construir mapa de disponibilidad
     const dispMap = {}
     ;(dispFresh || []).forEach(d => {
       const k = normLegajo(d.legajo)
       if (!dispMap[k]) dispMap[k] = {}
-      dispMap[k][d.dia] = d.turno
+      // disponibilidades duplicadas del mismo día: se UNEN
+      dispMap[k][d.dia] = turnosLugar.filter(tk => ((dispMap[k][d.dia] || '') + (d.turno || '')).includes(tk)).join('')
     })
 
-    const { error: errorBorrado } = await supabase.from('turnos').delete().eq('mes', MES).eq('anio', ANIO).in('sector', sectores)
-    if (errorBorrado) { setGenerando(false); alert('❌ Error borrando guardias anteriores: ' + errorBorrado.message + '\n\nNo se generó nada nuevo, para evitar duplicar.'); return }
+    // Lectura fresca de las guardias de los TRES destinos (mes anterior, actual y siguiente) para aplicar las reglas globales.
+    const vent = await leerTurnosVentana(MES, ANIO)
+    if (vent.error) { setGenerando(false); alert('⛔ No se pudieron leer las guardias existentes (' + vent.error + '). No se generó nada.'); return }
+    if ((vent.act || []).some(o => sectores.includes(o.sector))) { setGenerando(false); alert('ℹ Ya hay guardias cargadas en ' + L + ' para este mes: no se generó nada ni se borró nada. Actualizá la pantalla.'); return }
+    const estadoGen = crearEstadoGuardias(vent, MES, ANIO)
 
     const pool = efectivos.map(e => ({ ...e, hs: 0 }))
     const nuevos = []
@@ -1039,6 +1412,7 @@ export default function AdminApp() {
             const avail = (dispMap[normLegajo(e.legajo)] || {})[dia] || ''
             const yaAsignado = nuevos.some(n => n.legajo === e.legajo && n.turno === turno && n.dia === dia)
             if (!avail.includes(turno) || yaAsignado) return false
+            if (!estadoGen.puede(e.legajo, dia, turno, L).ok) return false   // 180 hs, superposición, 24 hs seguidas, descansos (tres destinos)
             // Puesto fijo: nunca elegir otro sector que el configurado (ni otro turno
             // si la regla especifica uno) — queda pendiente antes que asignarlo afuera.
             const fijo = fijoPorLegajo[normLegajo(e.legajo)]
@@ -1049,20 +1423,25 @@ export default function AdminApp() {
             return true
           }).sort((a, b) => a.hs - b.hs)
           candidatos.slice(0, cupoSlot(sector, turno)).forEach(e => {
+            if (!estadoGen.puede(e.legajo, dia, turno, L).ok) return
             e.hs += horasTurno
+            estadoGen.agregar(e.legajo, dia, turno, L)
             nuevos.push({ legajo: e.legajo, mes: MES, anio: ANIO, dia, turno, sector })
           })
         }
       }
     }
 
-    const bloqueadasGen = await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO)
-    if (bloqueadasGen.length) alert(`⛔ ${bloqueadasGen.length} guardia(s) NO se generaron por cruce de horario con otro lugar:\n` + bloqueadasGen.slice(0, 15).map(b => `   • ${b.legajo} — día ${b.dia}: ya tiene "${b.turnoO}" en ${b.lugarO} (día ${b.diaO})`).join('\n'))
-    for (let i = 0; i < nuevos.length; i += 500) {
-      const { error } = await supabase.from('turnos').insert(nuevos.slice(i, i + 500))
-      if (error) { setGenerando(false); setMsgGen(null); alert('❌ Error guardando guardias: ' + error.message + '\n\nNo se terminó de generar. Revisá antes de seguir.'); return }
+    let bloqueadasGen
+    try { bloqueadasGen = await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO) } catch (errG) { setGenerando(false); alert('⛔ ' + (errG?.message || 'No se pudo validar') + '. No se generó ni se guardó nada.'); return }
+    const textoVigiaGen = resumenVigia(bloqueadasGen, leg => nombreCompleto(leg))
+    // Un solo pedido: o se guardan todas o no se guarda ninguna (nunca queda un mes a medias).
+    if (nuevos.length > 0) {
+      const { error } = await supabase.from('turnos').insert(nuevos)
+      if (error) { setGenerando(false); setMsgGen(null); alert('❌ Error guardando guardias: ' + describirErrorTurnos(error) + '\n\nNo se guardó ninguna guardia de esta operación.'); return }
     }
     setMsgGen(`Se generaron ${nuevos.length} asignaciones.`)
+    if (textoVigiaGen) alert(textoVigiaGen)
     await cargarTodo(L); setGenerando(false)
   }
 
@@ -1125,7 +1504,7 @@ export default function AdminApp() {
     // cantidad fija del efectivo (única excepción autorizada al descanso). Solo lectura.
     const mesAntD = Number(MES) === 1 ? 12 : Number(MES) - 1, anioAntD = Number(MES) === 1 ? Number(ANIO) - 1 : Number(ANIO)
     const mesSigD = Number(MES) === 12 ? 1 : Number(MES) + 1, anioSigD = Number(MES) === 12 ? Number(ANIO) + 1 : Number(ANIO)
-    const [dispDataRes, { data: turnosEfDataExacto }, { data: turnosTodos }, { data: turnosMesTodos }, { data: turnosMesAnt }, { data: turnosMesSig }, { data: objetivoFijoRows }] = await Promise.all([
+    const [dispDataRes, rTEfEx, rTTodos, rTMesTodos, rTMesAnt, rTMesSig, rObjFijoR] = await Promise.all([
       COMPLETAR_EXACTO
         // Se lee toda la disponibilidad del lugar y se filtra por legajo normalizado (un espacio o una minúscula no hace perder días).
         ? fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&lugar=${lugarDetectado}`).then(r => r.json())
@@ -1136,8 +1515,17 @@ export default function AdminApp() {
       supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', MES).eq('anio', ANIO).limit(10000),
       COMPLETAR_EXACTO ? supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', mesAntD).eq('anio', anioAntD).limit(10000) : Promise.resolve({ data: [] }),
       COMPLETAR_EXACTO ? supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', mesSigD).eq('anio', anioSigD).limit(10000) : Promise.resolve({ data: [] }),
-      COMPLETAR_EXACTO ? supabase.from('efectivo_objetivo_fijo').select('legajo, cantidad, lugar, activo').eq('lugar', lugarDetectado).eq('activo', true) : Promise.resolve({ data: [] }),
+      COMPLETAR_EXACTO ? supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', lugarDetectado).eq('activo', true) : Promise.resolve({ data: [] }),   // select('*') trae también «modalidad» (ordinaria/especial); con la columna ausente sigue funcionando
     ])
+    // Si una lectura necesaria falla NO se interpreta como "no hay registros": se detiene todo sin guardar nada.
+    const errLecturaInd = [rTEfEx, rTTodos, rTMesTodos, rTMesAnt, rTMesSig, rObjFijoR].find(r => r && r.error)
+    if (errLecturaInd || !dispDataRes || dispDataRes.error || !Array.isArray(dispDataRes.data)) {
+      alert('⛔ No se pudo leer la información necesaria (' + ((errLecturaInd && errLecturaInd.error.message) || (dispDataRes && dispDataRes.error) || 'disponibilidad') + '). No se asignó ni se guardó nada.')
+      setAsignando(false)
+      return
+    }
+    const turnosEfDataExacto = rTEfEx.data, turnosTodos = rTTodos.data, turnosMesTodos = rTMesTodos.data, turnosMesAnt = rTMesAnt.data, turnosMesSig = rTMesSig.data, objetivoFijoRows = rObjFijoR.data
+    const NUEVO_IND = reglasDefinitivasVigentes(MES, ANIO)
     // Guardias que ya tiene en ESTE lugar. Desde diciembre 2026 se toman por legajo normalizado (antes, por legajo exacto).
     const turnosEfData = COMPLETAR_EXACTO
       ? (turnosMesTodos || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo) && SECTORES_APP.includes(o.sector))
@@ -1214,7 +1602,7 @@ export default function AdminApp() {
     // Desde diciembre 2026: descanso de 12 hs por horario REAL entre todas sus guardias de los tres lugares, incluyendo
     // el mes anterior y el siguiente. Horarios: los mismos de siempre (rangoTurnoGlobal).
     // Única excepción autorizada: efectivo con "cantidad fija" en este lugar (no se le exige el descanso; nunca superposición).
-    const excepcionDescanso = COMPLETAR_EXACTO && (objetivoFijoRows || []).some(r => normLegajo(r.legajo) === normLegajo(legajo))
+    const excepcionDescanso = COMPLETAR_EXACTO && (objetivoFijoRows || []).some(r => normLegajo(r.legajo) === normLegajo(legajo) && !esFijaOrdinaria(r))
     const diasMesActD = new Date(Number(ANIO), Number(MES), 0).getDate()
     const diasMesAntD = new Date(anioAntD, mesAntD, 0).getDate()
     const rangosPropiosD = !COMPLETAR_EXACTO ? [] : [
@@ -1222,7 +1610,22 @@ export default function AdminApp() {
       ...(turnosMesAnt || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo)).map(o => rangoTurnoGlobal(parseInt(o.dia) - diasMesAntD, o.turno, lugarDeSectorGlobal(o.sector))),
       ...(turnosMesSig || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo)).map(o => rangoTurnoGlobal(parseInt(o.dia) + diasMesActD, o.turno, lugarDeSectorGlobal(o.sector))),
     ]
+    // Reglas definitivas (desde enero 2027): intervalos propios CON lugar, para calcular cadenas de servicio de los tres destinos.
+    const intervalosPropiosD = !NUEVO_IND ? [] : [
+      ...(turnosMesTodos || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo)).map(o => { const lg = lugarDeSectorGlobal(o.sector); const r = rangoTurnoGlobal(parseInt(o.dia), o.turno, lg); return { s: r[0], e: r[1], lugar: lg } }),
+      ...(turnosMesAnt || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo)).map(o => { const lg = lugarDeSectorGlobal(o.sector); const r = rangoTurnoGlobal(parseInt(o.dia) - diasMesAntD, o.turno, lg); return { s: r[0], e: r[1], lugar: lg } }),
+      ...(turnosMesSig || []).filter(o => normLegajo(o.legajo) === normLegajo(legajo)).map(o => { const lg = lugarDeSectorGlobal(o.sector); const r = rangoTurnoGlobal(parseInt(o.dia) + diasMesActD, o.turno, lg); return { s: r[0], e: r[1], lugar: lg } }),
+    ]
     function descansoRealOk(dia, turno, asignadosHastaAhora) {
+      if (NUEVO_IND) {
+        const rcN = rangoTurnoGlobal(dia, turno, lugarDetectado)
+        const nuevosIv = (asignadosHastaAhora || []).map(a => { const r = rangoTurnoGlobal(parseInt(a.dia), a.turno, lugarDetectado); return { s: r[0], e: r[1], lugar: lugarDetectado } })
+        const ex = [...intervalosPropiosD, ...nuevosIv]
+        const cand = [{ s: rcN[0], e: rcN[1], lugar: lugarDetectado }]
+        if (!reglaAbsolutaOk(ex, cand).ok) return false                                   // máximo absoluto de 24 hs seguidas y 12 hs posteriores
+        // Mismo destino: 12 hs de descanso (la cantidad fija ESPECIAL es la única excepción; nunca por encima del máximo absoluto)
+        return excepcionDescanso ? true : descansoMismoDestinoOk(ex, cand, lugarDetectado, DESCANSO_MISMO_DESTINO_MIN).ok
+      }
       const rc = rangoTurnoGlobal(dia, turno, lugarDetectado)
       const margen = excepcionDescanso ? 0 : 12 * 60
       const nuevosR = (asignadosHastaAhora || []).map(a => rangoTurnoGlobal(parseInt(a.dia), a.turno, lugarDetectado))
@@ -1239,7 +1642,8 @@ export default function AdminApp() {
       // fecha, ni en este lugar ni en otro. Así no se arma día + noche en una misma fecha.
       if (COMPLETAR_EXACTO && tipoTurno !== 'doble') {
         if (conjunto.some(a => a.dia === dia)) return false
-        if (turnosOtrosLugares.some(o => parseInt(o.dia) === dia)) return false
+        // Desde enero 2027 entre destinos DISTINTOS se puede seguir sin descanso (rigen la superposición y el máximo de 24 hs seguidas).
+        if (!NUEVO_IND && turnosOtrosLugares.some(o => parseInt(o.dia) === dia)) return false
         return descansoRealOk(dia, turno, asignadosHastaAhora)
       }
       if (ES_MOD) return true
@@ -1469,17 +1873,19 @@ export default function AdminApp() {
       }
     }
 
-    ;(await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO)).forEach(b => crucesVistos.set('b' + b.dia + b.turno, { dia: b.dia, lugar: b.lugarO, diaO: b.diaO, turnoO: b.turnoO }))
+    let bloqIndiv
+    try { bloqIndiv = await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO) } catch (errBI) { alert('⛔ ' + (errBI?.message || 'No se pudo validar') + '. No se asignó ni se guardó nada.'); setAsignando(false); return }
+    bloqIndiv.forEach(b => crucesVistos.set('b' + b.dia + b.turno, { dia: b.dia, lugar: b.lugarO || 'otro destino', diaO: b.diaO, turnoO: b.turnoO, motivo: b.motivo }))
+    const textoVigiaInd = resumenVigia(bloqIndiv, leg => nombreCompleto(leg))
     if (nuevos.length === 0) {
-      alert('✗ No se pudo asignar ninguna guardia. Verificá disponibilidad, slots disponibles y que no se crucen con otro lugar.')
+      alert('✗ No se pudo asignar ninguna guardia. Verificá disponibilidad, slots disponibles y que no se crucen con otro lugar.' + (textoVigiaInd ? `\n\n${textoVigiaInd}` : ''))
       setAsignando(false)
       return
     }
 
-    for (let i = 0; i < nuevos.length; i += 100) {
-      const { error } = await supabase.from('turnos').insert(nuevos.slice(i, i + 100))
-      if (error) { setAsignando(false); alert('❌ Error guardando: ' + error.message + '\n\nEs posible que no se hayan guardado todas las guardias.'); return }
-    }
+    // Un solo pedido: o se guardan todas o no se guarda ninguna.
+    const { error: errInsInd } = await supabase.from('turnos').insert(nuevos)
+    if (errInsInd) { setAsignando(false); alert('❌ Error guardando: ' + errInsInd.message + '\n\nNo se guardó ninguna guardia de este pedido. Actualizá la pantalla para ver el estado real.'); return }
     setModalAsignar(null)
     setAsignando(false)
     await cargarTodo(lugarDetectado)
@@ -1498,8 +1904,9 @@ export default function AdminApp() {
     }
     if (crucesVistos.size > 0) {
       const lista = [...crucesVistos.values()].sort((a, b) => a.dia - b.dia).slice(0, 8)
-      msg += `\n\n⚠ Se evitaron días por cruce de horario con otro lugar: ` + lista.map(c => `día ${c.dia} (ya tiene turno "${c.turnoO}" en ${c.lugar}, día ${c.diaO})`).join('; ')
+      msg += `\n\n⚠ Se evitaron días por cruce de horario con otro lugar: ` + lista.map(c => c.motivo ? `día ${c.dia} (${c.motivo})` : `día ${c.dia} (ya tiene turno "${c.turnoO}" en ${c.lugar}, día ${c.diaO})`).join('; ')
     }
+    if (textoVigiaInd) msg += `\n\n${textoVigiaInd}`
     if (nuevos.length < cantidad) {
       msg += COMPLETAR_EXACTO
         ? `\n⚠ Para llegar a ${totalPedido} faltaban ${cantidad}, pero se pudieron agregar ${nuevos.length}.`
@@ -1518,8 +1925,8 @@ export default function AdminApp() {
         else if (rel.length === 0) m1 = 'ya la tiene cargada'
         else if (COMPLETAR_EXACTO && tipoTurno !== 'doble' && usados.some(u => u.dia === dia)) m1 = 'ya tiene otra guardia ese día'
         else if (rel.every(tk => cruceConOtroLugar(dia, tk))) m1 = 'cruce con otro lugar'
-        else if (COMPLETAR_EXACTO && tipoTurno !== 'doble' && turnosOtrosLugares.some(o => parseInt(o.dia) === dia)) m1 = 'ya tiene guardia ese día en otro lugar'
-        else if (COMPLETAR_EXACTO && rel.every(tk => !descansoRealOk(dia, tk, nuevos))) m1 = 'sin descanso de 12 hs'
+        else if (COMPLETAR_EXACTO && !NUEVO_IND && tipoTurno !== 'doble' && turnosOtrosLugares.some(o => parseInt(o.dia) === dia)) m1 = 'ya tiene guardia ese día en otro lugar'
+        else if (COMPLETAR_EXACTO && rel.every(tk => !descansoRealOk(dia, tk, nuevos))) m1 = NUEVO_IND ? 'sin descanso o máximo de 24 hs seguidas' : 'sin descanso de 12 hs'
         else if (!COMPLETAR_EXACTO && rel.every(tk => (tk === 'd' && usados.some(u => u.dia === dia - 1 && u.turno === 'n')) || (tk === 'n' && usados.some(u => u.dia === dia + 1 && u.turno === 'd')))) m1 = 'sin descanso de 12 hs'
         else if (!rel.some(tk => (fijo ? [fijo.sector] : SECTORES_APP).some(sx => (ocupacion[dia+'-'+tk+'-'+sx] || 0) < cupoSlot(sx, tk) && (!fijo || !fijo.turno || fijo.turno === tk)))) m1 = 'sin lugar libre en el cronograma'
         else m1 = 'libre'
@@ -1544,11 +1951,39 @@ export default function AdminApp() {
       const horasTurno = L === 'MODULAR' ? 8 : 12
 
       // Datos frescos desde Supabase: disponibilidad del día + turnos del mes
-      const [dispDiaRes, { data: turnosMes }] = await Promise.all([
+      const [dispDiaRes, turnosMesRes] = await Promise.all([
         fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&dia=${dia}&lugar=${L}`).then(r => r.json()),
         supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', MES).eq('anio', ANIO).in('sector', sectores).limit(10000)
       ])
+      if (turnosMesRes.error || !dispDiaRes || dispDiaRes.error || !Array.isArray(dispDiaRes.data)) {
+        setRellenandoDia(null)
+        alert('❌ No se pudo leer la base para completar el día (' + ((turnosMesRes.error && turnosMesRes.error.message) || (dispDiaRes && dispDiaRes.error) || 'sin datos de disponibilidad') + ').\n\nNo se guardó nada.')
+        return
+      }
+      const turnosMes = turnosMesRes.data
       const dispDia = dispDiaRes.data
+      // Las reglas globales (180 hs, superposición, cadenas de 24 hs) se calculan con los TRES destinos, el mes anterior y el siguiente.
+      const vent = await leerTurnosVentana(MES, ANIO)
+      if (vent.error) { setRellenandoDia(null); alert('❌ No se pudo leer la base para completar el día (' + vent.error + ').\n\nNo se guardó nada.'); return }
+      const NUEVO_DIA = reglasDefinitivasVigentes(MES, ANIO)
+      // Desde enero 2027: respeta el objetivo individual vigente (cantidad fija o mes anterior), lo ya asignado y los casos especiales autorizados.
+      // Si no se puede leer alguno de estos datos, se detiene la operación (nunca se asume "sin objetivo" ni "sin excepciones").
+      let objetivosDia = null, excepcion24Dia = new Set(), yaEnMes = {}
+      if (NUEVO_DIA) {
+        const prevM = mesAnteriorDe(MES, ANIO)
+        const [rPrevO, rObjO, rEspO] = await Promise.all([
+          supabase.from('turnos').select('legajo').eq('mes', prevM.mes).eq('anio', prevM.anio).in('sector', sectores).limit(10000),
+          supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', L).eq('activo', true),
+          supabase.from('efectivos_especiales').select('*').eq('lugar', L).eq('activo', true),
+        ])
+        const errObj = rPrevO.error || rObjO.error || rEspO.error
+        if (errObj) { setRellenandoDia(null); alert('❌ No se pudieron leer los objetivos o los casos especiales para completar el día (' + errObj.message + ').\n\nNo se guardó nada.'); return }
+        const ob = construirObjetivosDestino(rObjO.data, rPrevO.data, MES, ANIO)
+        objetivosDia = ob.porLegajo
+        ;(rEspO.data || []).forEach(e => { if (e.tipo === '24hs' || e.tipo === 'doble') excepcion24Dia.add(normLegajo(e.legajo1)) })
+        ob.especiales.forEach(k => excepcion24Dia.add(k))
+        ;(turnosMes || []).forEach(t => { const k = normLegajo(t.legajo); yaEnMes[k] = (yaEnMes[k] || 0) + 1 })
+      }
 
       const ocupacion = {}
       const hsMap = {}
@@ -1562,7 +1997,8 @@ export default function AdminApp() {
       })
 
       const dispMap = {}
-      ;(dispDia || []).forEach(d => { dispMap[normLegajo(d.legajo)] = d.turno || '' })
+      // Disponibilidades duplicadas del mismo efectivo, fecha y destino: se UNEN (nunca queda solo la última fila).
+      ;(dispDia || []).forEach(d => { const k = normLegajo(d.legajo); dispMap[k] = TURNOS_LUGAR.filter(tk => ((dispMap[k] || '') + (d.turno || '')).includes(tk)).join('') })
 
       const nuevos = []
       const nuevosPorLegajo = {}
@@ -1585,8 +2021,13 @@ export default function AdminApp() {
         return true
       }
 
+      // Horas del mes SUMANDO los tres destinos (por legajo normalizado) + lo nuevo de esta operación.
       function horasDe(legajo) {
-        return (hsMap[legajo] || 0) + ((nuevosPorLegajo[legajo] || []).length * horasTurno)
+        return horasMesDePersona(vent, legajo) + ((nuevosPorLegajo[legajo] || []).length * horasTurno)
+      }
+      const estadoDia = crearEstadoGuardias(vent, MES, ANIO)
+      function reglasGlobalesOk(legajo, diaX, turnoX) {
+        return estadoDia.puede(legajo, diaX, turnoX, L, { excepcionMismoDestino: true }).ok   // (el descanso del mismo destino ya lo controla cumpleDescanso)
       }
 
       // Disponibles para un turno en un sector dado: con disponibilidad cargada, sin
@@ -1599,8 +2040,17 @@ export default function AdminApp() {
           if (!avail.includes(turno)) return false
           if (nuevos.some(n => n.legajo === e.legajo && n.dia === dia && n.turno === turno)) return false
           if ((turnosPorLegajo[e.legajo] || []).some(a => a.dia === dia && a.turno === turno)) return false
-          if (horasDe(e.legajo) >= 180) return false
-          if (!cumpleDescanso(e.legajo, dia, turno)) return false
+          if (horasDe(e.legajo) + horasTurno > 180) return false                    // tope ABSOLUTO de 180 hs sumando los tres destinos
+          if (NUEVO_DIA) {
+            // Objetivo individual vigente: nunca a quien tiene objetivo 0 o ya lo completó (guardias del mes en este destino + las de esta operación).
+            const kn = normLegajo(e.legajo)
+            if ((yaEnMes[kn] || 0) + (nuevosPorLegajo[e.legajo] || []).length >= (objetivosDia[kn] || 0)) return false
+            // Descanso del mismo destino (incluye mes anterior, siguiente y cambio de año; salvo excepción autorizada), superposición, 24 hs y 12 hs posteriores.
+            if (!estadoDia.puede(e.legajo, dia, turno, L, { excepcionMismoDestino: excepcion24Dia.has(kn) }).ok) return false
+          } else {
+            if (!cumpleDescanso(e.legajo, dia, turno)) return false
+            if (!reglasGlobalesOk(e.legajo, dia, turno)) return false                // 180 hs (antes de enero 2027 solo ese control global)
+          }
           const fijo = fijoPorLegajo[normLegajo(e.legajo)]
           if (fijo) {
             if (fijo.sector !== sector) return false
@@ -1624,6 +2074,7 @@ export default function AdminApp() {
           nuevos.push({ legajo: e.legajo, mes: MES, anio: ANIO, dia, turno, sector })
           if (!nuevosPorLegajo[e.legajo]) nuevosPorLegajo[e.legajo] = []
           nuevosPorLegajo[e.legajo].push({ dia, turno })
+          estadoDia.agregar(e.legajo, dia, turno, L)
           ocupacion[dia + '-' + turno + '-' + sector] = (ocupacion[dia + '-' + turno + '-' + sector] || 0) + 1
         }
       }
@@ -1634,23 +2085,24 @@ export default function AdminApp() {
       })
 
       const bloqueadasDia = await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO)
-      if (bloqueadasDia.length) alert(`⛔ ${bloqueadasDia.length} guardia(s) NO se asignaron por cruce de horario con otro lugar:\n` + bloqueadasDia.slice(0, 15).map(b => `   • ${b.legajo} — día ${b.dia}: ya tiene "${b.turnoO}" en ${b.lugarO} (día ${b.diaO})`).join('\n'))
+      const textoVigiaDia = resumenVigia(bloqueadasDia, leg => nombreCompleto(leg))
       if (nuevos.length === 0) {
         let m = `Día ${dia}: no se asignó ninguna guardia nueva.`
         m += avisos.length ? `\n\n${avisos.join('\n')}` : ` Ya estaba completo o no hay disponibilidad cargada.`
+        if (textoVigiaDia) m += `\n\n${textoVigiaDia}`
         alert(m)
         setRellenandoDia(null)
         return
       }
 
-      for (let i = 0; i < nuevos.length; i += 100) {
-        const { error } = await supabase.from('turnos').insert(nuevos.slice(i, i + 100))
-        if (error) { setRellenandoDia(null); alert('❌ Error guardando: ' + error.message + '\n\nEs posible que no se hayan guardado todas las guardias.'); return }
-      }
+      // Un solo pedido: o se guardan todas o no se guarda ninguna
+      const { error: errIns } = await supabase.from('turnos').insert(nuevos)
+      if (errIns) { setRellenandoDia(null); alert('❌ Error guardando: ' + errIns.message + '\n\nNo se guardó ninguna guardia de este pedido. Actualizá la pantalla para ver el estado real.'); return }
       await cargarTodo(L)
 
       let m = `✓ Día ${dia}: se asignaron ${nuevos.length} guardias.`
       if (avisos.length) m += `\n\n⚠ Quedaron lugares sin cubrir:\n${avisos.join('\n')}`
+      if (textoVigiaDia) m += `\n\n${textoVigiaDia}`
       alert(m)
     } catch (err) {
       alert('Error al completar el día: ' + (err?.message || err))
@@ -1680,7 +2132,14 @@ export default function AdminApp() {
   }
 
   async function cargarEspeciales() {
-    const { data } = await supabase.from('efectivos_especiales').select('*').eq('lugar', APP_LUGAR).eq('activo',true)
+    const { data, error: errEsp } = await supabase.from('efectivos_especiales').select('*').eq('lugar', APP_LUGAR).eq('activo',true)
+    if (errEsp) {
+      // Una lectura fallida NO es "no hay casos especiales": se bloquea la asignación y se deja todo como estaba.
+      lecturasOk.current.especiales = false
+      setRapidaMsg('⛔ No se pudieron leer los casos especiales (' + errEsp.message + '). No se asigna ni se guarda nada hasta poder leerlos. Tocá "Actualizar".')
+      return
+    }
+    lecturasOk.current.especiales = true
     const lista = data || []
     setEspeciales(lista)
     // Precargar 24hs y doble turno en sus respectivos estados
@@ -1711,7 +2170,14 @@ export default function AdminApp() {
   }
 
   async function cargarPuestoFijo() {
-    const { data } = await supabase.from('efectivo_puesto_fijo').select('*').eq('lugar', APP_LUGAR).eq('activo', true)
+    const { data, error: errPf } = await supabase.from('efectivo_puesto_fijo').select('*').eq('lugar', APP_LUGAR).eq('activo', true)
+    const faltaTabla = !!(errPf && /does not exist|no existe|could not find the table|PGRST205|42P01/i.test((errPf.message || '') + ' ' + (errPf.code || '')))
+    if (errPf && !faltaTabla) {
+      lecturasOk.current.puesto = false
+      setRapidaMsg('⛔ No se pudieron leer los puestos fijos (' + errPf.message + '). No se asigna ni se guarda nada hasta poder leerlos. Tocá "Actualizar".')
+      return
+    }
+    lecturasOk.current.puesto = true
     setPuestoFijoReglas(data || [])
   }
 
@@ -1739,33 +2205,253 @@ export default function AdminApp() {
     await cargarPuestoFijo()
   }
 
-  async function cargarObjetivoFijo() {
-    const { data } = await supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', APP_LUGAR).eq('activo', true)
-    setObjetivoReglas(data || [])
+  // ── Cantidad fija: guardado TRANSACCIONAL (herramienta manual y botones [−] [+]) ───────────────────────────────
+  // Todo se guarda con UNA sola llamada a la función SQL polad_aplicar_ajustes_objetivo (SQL/cantidad_fija_instalacion.sql):
+  // todo o nada, serializada por destino (dos administradores no se pisan), con verificación de cambios simultáneos, una
+  // única regla activa por legajo normalizado y destino, historial (se desactiva, nunca se borra) y protección de las reglas
+  // ESPECIALES. Si la función no está instalada el guardado se BLOQUEA: no hay actualizaciones sueltas como alternativa.
+  const nombreCortoDe = leg => ((efectivos.find(e => normLegajo(e.legajo) === normLegajo(leg))?.nombre) || String(leg)).split(',')[0]
+
+  function describirErrorObjetivo(error) {
+    const msg = String((error && error.message) || '')
+    const code = String((error && error.code) || '')
+    const m = /POLAD:([A-Z_]+)(?::(.*))?/.exec(msg)
+    if (m) {
+      const nom = m[2] ? nombreCortoDe(m[2]) : ''
+      switch (m[1]) {
+        case 'CAMBIO_SIMULTANEO': return { mensaje: `${nom}: su cantidad fija cambió desde otro lugar mientras trabajabas (o ya existe una regla que no estaba a la vista).` }
+        case 'ESPECIAL_PROTEGIDA': return { mensaje: `${nom} tiene una cantidad fija ESPECIAL: no se sobrescribe.` }
+        case 'MODALIDAD_DISTINTA': return { mensaje: `${nom} tiene activa una cantidad fija de otra modalidad: no se sobrescribe.` }
+        case 'DUPLICADOS': return { mensaje: `${nom} tiene MÁS DE UNA cantidad fija activa en ${APP_LUGAR} (duplicado anterior). No se corrigió ni se borró nada: revisalo en «Cantidad fija».` }
+        case 'CANTIDAD_FUERA_DE_RANGO': return { mensaje: `${nom}: cantidad fuera del rango permitido (0 a ${MAX_OBJETIVO}).` }
+        default: return { mensaje: `El servidor rechazó el guardado (${m[1]}${nom ? ': ' + nom : ''}).` }
+      }
+    }
+    if (code === 'PGRST202' || code === '42883' || /could not find the function|schema cache/i.test(msg) && /polad_aplicar_ajustes_objetivo/i.test(msg)) {
+      return { bloqueado: true, mensaje: 'Falta instalar en Supabase la función SQL de guardado seguro (archivo cantidad_fija_instalacion.sql). El guardado quedó BLOQUEADO: no se guardó nada.' }
+    }
+    if (/modalidad/i.test(msg) && /column/i.test(msg)) {
+      return { bloqueado: true, mensaje: 'Falta ejecutar en Supabase el archivo cantidad_fija_instalacion.sql (columna «modalidad»). No se guardó nada.' }
+    }
+    if (error && error.red) return { incierto: true, mensaje: 'No se pudo confirmar el guardado (se cortó la conexión). Presioná ↻ Actualizar y mirá qué quedó vigente antes de repetir.' }
+    return { mensaje: 'No se guardó nada: ' + (msg || 'error desconocido') }
   }
 
-  async function agregarObjetivoFijo() {
-    if (!nuevoObjetivoLeg.trim()) return alert('Seleccioná el efectivo.')
-    const cant = parseInt(nuevoObjetivoCantidad, 10)
-    if (!cant || cant <= 0) return alert('Ingresá una cantidad válida (mayor a 0).')
-    // A lo sumo una regla activa por legajo+lugar: si ya tenía una cantidad fija
-    // configurada, se desactiva primero (nunca quedan dos activas en conflicto).
-    await supabase.from('efectivo_objetivo_fijo').update({ activo: false })
-      .eq('lugar', APP_LUGAR).eq('legajo', nuevoObjetivoLeg.trim()).eq('activo', true)
-    const { error } = await supabase.from('efectivo_objetivo_fijo').insert({
-      lugar: APP_LUGAR,
-      legajo: nuevoObjetivoLeg.trim(),
-      cantidad: cant,
-      activo: true,
+  // Llama a la función SQL y, recién si el servidor confirma, VERIFICA leyendo de nuevo. Nunca devuelve ok sin esa verificación.
+  async function guardarObjetivosTransaccional(items) {
+    const { data, error } = await supabase.rpc('polad_aplicar_ajustes_objetivo', { p_lugar: APP_LUGAR, p_ajustes: items })
+    if (error) return { ok: false, ...describirErrorObjetivo(error) }
+    if (!data || data.ok !== true) return { ok: false, mensaje: 'El servidor no confirmó el guardado.' }
+    const { data: vig, error: eV } = await supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', APP_LUGAR).eq('activo', true)
+    if (eV) return { ok: false, incierto: true, mensaje: 'El servidor respondió, pero no se pudo verificar lo guardado (' + eV.message + '). Presioná ↻ Actualizar antes de seguir.' }
+    const mal = items.filter(it => {
+      const a = (vig || []).filter(r => normLegajo(r.legajo) === normLegajo(it.legajo))
+      return !(a.length === 1 && a[0].cantidad === it.cantidad && (a[0].modalidad || 'especial') === it.modalidad)
     })
-    if (error) return alert('Error al guardar: ' + error.message + '\n\nVerificá que la tabla efectivo_objetivo_fijo exista en Supabase (ejecutá migracion_objetivo_fijo.sql).')
-    setNuevoObjetivoLeg(''); setNuevoObjetivoCantidad('')
-    await cargarObjetivoFijo()
-    await cargarRapida()
+    if (mal.length) return { ok: false, incierto: true, mensaje: 'El servidor respondió, pero lo guardado no coincide con lo pedido para: ' + mal.map(x => nombreCortoDe(x.legajo)).join(', ') + '. Presioná ↻ Actualizar y revisá.' }
+    return { ok: true, data }
+  }
+
+  // Duplicados anteriores (dos reglas activas del mismo legajo normalizado y destino): solo se INFORMAN.
+  function detectarDuplicadosObjetivo(reglas) {
+    const por = {}
+    ;(reglas || []).forEach(r => { const k = normLegajo(r.legajo); (por[k] = por[k] || []).push(r) })
+    return Object.keys(por).filter(k => por[k].length > 1).map(k => ({ legajo: k, ids: por[k].map(r => r.id) }))
+  }
+
+  // Aviso de 180 hs: suma lo que cada efectivo tendría como objetivo en los TRES destinos. Solo lee; no cambia nada.
+  async function avisosTopeHoras(legajos, nuevosEnEsteDestino) {
+    const prev = mesAnteriorDe(MES, ANIO)
+    const [rReglas, rPrev] = await Promise.all([
+      supabase.from('efectivo_objetivo_fijo').select('*').eq('activo', true),
+      supabase.from('turnos').select('legajo, sector').eq('mes', prev.mes).eq('anio', prev.anio).limit(10000),
+    ])
+    if (rReglas.error || rPrev.error) return { error: (rReglas.error || rPrev.error).message }
+    const out = {}
+    const horasDe = lug => lug === 'MODULAR' ? 8 : 12
+    legajos.forEach(leg => {
+      const k = normLegajo(leg)
+      let total = (nuevosEnEsteDestino[leg] || 0) * HORAS_TURNO
+      const partes = [`${APP_LUGAR}: ${nuevosEnEsteDestino[leg] || 0} × ${HORAS_TURNO} hs`]
+      ;['HIGA', 'UPA', 'MODULAR'].filter(x => x !== APP_LUGAR).forEach(lug => {
+        const regla = (rReglas.data || []).find(r => r.lugar === lug && normLegajo(r.legajo) === k)
+        const hechas = (rPrev.data || []).filter(t => normLegajo(t.legajo) === k && lugarDeSectorGlobal(t.sector) === lug).length
+        const objetivo = regla ? regla.cantidad : hechas
+        if (objetivo > 0) { total += objetivo * horasDe(lug); partes.push(`${lug}: ${objetivo} × ${horasDe(lug)} hs`) }
+      })
+      if (total > 180) out[leg] = `Sus objetivos en los tres destinos suman ${total} hs (${partes.join(' + ')}), más de 180 hs: el sistema nunca asigna por encima de 180 hs. No se modificó ningún otro destino.`
+    })
+    return { avisos: out }
+  }
+
+  async function cargarObjetivoFijo() {
+    const { data, error } = await supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', APP_LUGAR).eq('activo', true)
+    if (error) { lecturasOk.current.objetivo = false; setObjetivoReglas([]); setRapidaMsg('⛔ No se pudieron leer las cantidades fijas (' + error.message + '). No se asigna ni se guarda nada hasta que se pueda leer.'); return false }
+    lecturasOk.current.objetivo = true
+    setObjetivoReglas(data || [])
+    setObjetivoDuplicados(detectarDuplicadosObjetivo(data))
+    return true
+  }
+
+  function agregarObjetivoFijo() { return prepararObjetivoFijo() }
+
+  // Paso 1 (herramienta manual): valida, calcula el resumen (cantidad anterior, diferencia, avisos) y lo muestra. No guarda nada.
+  async function prepararObjetivoFijo() {
+    const leg = nuevoObjetivoLeg.trim()
+    if (!leg) return alert('Seleccioná el efectivo.')
+    const cant = parseInt(nuevoObjetivoCantidad, 10)
+    const modalidad = nuevoObjetivoModalidad === 'especial' ? 'especial' : 'ordinaria'
+    if (modalidad === 'ordinaria') {
+      if (isNaN(cant) || cant < 0 || cant > MAX_OBJETIVO) return alert(`Ingresá una cantidad válida (de 0 a ${MAX_OBJETIVO} guardias).`)
+    } else if (!cant || cant <= 0 || cant > MAX_OBJETIVO) return alert(`Ingresá una cantidad válida (de 1 a ${MAX_OBJETIVO} guardias).`)
+    const ef = efectivos.find(e => normLegajo(e.legajo) === normLegajo(leg))
+    const nombre = ef ? ef.nombre : leg
+    // Se vuelve a leer la base (no solo lo que había en pantalla) para tomar la cantidad anterior real.
+    const { data: vig, error: eVig } = await supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', APP_LUGAR).eq('activo', true)
+    if (eVig) return alert('No se pudieron leer las cantidades fijas vigentes (' + eVig.message + '). No se continuó.')
+    const activas = (vig || []).filter(r => normLegajo(r.legajo) === normLegajo(leg))
+    if (activas.length > 1) return alert(`⛔ ${nombre} tiene MÁS DE UNA cantidad fija activa en ${APP_LUGAR} (duplicado anterior). No se corrige ni se borra nada automáticamente: revisalo con quien administra la base.`)
+    const reglaActual = activas[0] || null
+    const modActual = reglaActual ? (esFijaOrdinaria(reglaActual) ? 'ordinaria' : 'especial') : null
+    // Nunca se pisa una cantidad fija de la OTRA modalidad: primero hay que quitarla a propósito con la ✕.
+    if (reglaActual && modActual !== modalidad) {
+      return alert(`⛔ ${nombre} ya tiene una cantidad fija ${modActual} activa (${reglaActual.cantidad} guardias).\n\nNo se sobrescribe. Si querés cambiarle la modalidad, primero quitala con la ✕ de la lista y después configurala de nuevo.`)
+    }
+    // Cantidad anterior: la regla vigente (misma modalidad) o, si no hay, las guardias que tuvo el mes anterior en este destino.
+    const prev = mesAnteriorDe(MES, ANIO)
+    let anterior = 0, origen = ''
+    if (reglaActual) { anterior = reglaActual.cantidad; origen = `cantidad fija ${modActual} vigente` }
+    else {
+      const { data: tp, error: eTp } = await supabase.from('turnos').select('legajo').eq('mes', prev.mes).eq('anio', prev.anio).in('sector', SECTORES_POR_LUGAR[APP_LUGAR]).limit(10000)
+      if (eTp) return alert('No se pudieron leer las guardias del mes anterior (' + eTp.message + '). No se continuó: no se interpreta como "cero guardias".')
+      anterior = (tp || []).filter(t => normLegajo(t.legajo) === normLegajo(leg)).length
+      origen = `guardias en ${MESES_NOMBRES[prev.mes - 1]} ${prev.anio}`
+    }
+    const avisos = []
+    const pf = (puestoFijoReglas || []).find(r => normLegajo(r.legajo) === normLegajo(leg))
+    if (pf) avisos.push(`Tiene PUESTO FIJO en «${pf.sector}»${pf.turno ? ' (solo ' + pf.turno + ')' : ''}: sus guardias solo se asignan en ese sector. Si ahí no hay lugar, quedan pendientes (no se reparten en otro).`)
+    ;(especiales || []).forEach(e => {
+      if (e.tipo === '24hs' && String(e.legajo1) === String(leg)) avisos.push('Está marcado para guardias de 24 hs: ese caso especial se asigna aparte y no cambia por tener cantidad fija.')
+      if (e.tipo === 'pareja' && (String(e.legajo1) === String(leg) || String(e.legajo2) === String(leg))) avisos.push('Tiene una PAREJA configurada: la parte en pareja se asigna junta y se limita al menor de los dos objetivos.')
+    })
+    if (modalidad === 'ordinaria' && !fijaOrdinariaVigente(MES, ANIO)) avisos.push(`La modalidad ordinaria solo se aplica desde ${MESES_NOMBRES[FIJA_ORD_DESDE.mes - 1]} ${FIJA_ORD_DESDE.anio}. En los meses anteriores se sigue usando la cantidad del mes anterior.`)
+    const rH = await avisosTopeHoras([leg], { [leg]: cant })
+    if (rH.error) return alert('No se pudieron leer los objetivos de los otros destinos (' + rH.error + '). No se continuó.')
+    if (rH.avisos[leg]) avisos.push(rH.avisos[leg])
+    setObjetivoConfirm({ leg, nombre, modalidad, cant, anterior, origen, dif: cant - anterior, difHoras: (cant - anterior) * HORAS_TURNO, avisos, esCambio: !!reglaActual, reglaId: reglaActual ? reglaActual.id : null, reglaCant: reglaActual ? reglaActual.cantidad : null })
+  }
+
+  // Paso 2 (herramienta manual): recién acá se guarda (el administrador tocó «Confirmar»). Transaccional.
+  async function confirmarObjetivoFijo() {
+    const c = objetivoConfirm
+    if (!c || ajustesGuardando) return
+    setAjustesGuardando(true)
+    try {
+      const r = await guardarObjetivosTransaccional([{ legajo: c.leg, cantidad: c.cant, modalidad: c.modalidad, esperado_id: c.reglaId, esperado_cantidad: c.reglaId != null ? c.reglaCant : null }])
+      if (!r.ok) {
+        alert('⛔ ' + r.mensaje + (r.bloqueado || r.incierto ? '' : '\n\nLa cantidad anterior sigue vigente. Actualizá la pantalla y volvé a intentar.'))
+        if (r.incierto) { setObjetivoConfirm(null); await cargarObjetivoFijo(); await cargarRapida() }
+        return
+      }
+      setObjetivoConfirm(null)
+      setAjustesObj(prev => { const n = { ...prev }; delete n[c.leg]; return n })
+      setNuevoObjetivoLeg(''); setNuevoObjetivoCantidad('')
+      await cargarObjetivoFijo()
+      await cargarRapida()
+      setRapidaMsg(`✓ Guardado y verificado: ${c.nombre.split(',')[0]} — ${c.cant} guardias (${c.modalidad}) en ${APP_LUGAR}. No se asignó ni se quitó ninguna guardia.`)
+    } finally { setAjustesGuardando(false) }
+  }
+
+  // ── Ajustes de objetivo con [−] [+] (HIGA, UPA y MODULAR, desde enero 2027) ───────────────────────────────────────
+  // Usan EXACTAMENTE la modalidad «Cantidad fija ordinaria» (misma tabla, mismas reglas). Cada destino tiene sus objetivos
+  // independientes. Solo cambian objetivos mensuales: no asignan, no quitan guardias, no tocan disponibilidad.
+  // Hasta confirmar viven solo en pantalla.
+  function ajustarObjetivo(i, delta) {
+    if (!fijaOrdinariaVigente(MES, ANIO)) return
+    const nombre = (i.nombre || i.legajo).split(',')[0]
+    if (i.objetivoFijo) {
+      return alert(`⛔ ${nombre} tiene una cantidad fija ESPECIAL (${i.objetivo} guardias) en ${APP_LUGAR}.\n\nLos botones [−] [+] solo modifican cantidades fijas ordinarias y nunca pisan una especial. Para cambiarla: Reglas especiales → Cantidad fija, quitá la especial con la ✕ y configurá una ordinaria.`)
+    }
+    if (i.referenciaTemporal) {
+      return alert(`⛔ ${nombre} figura con una referencia temporal («Incluir a todos»), no con un objetivo propio. Primero quitá esa referencia de la lista.`)
+    }
+    setAjustesObj(prev => {
+      const actual = prev[i.legajo] != null ? prev[i.legajo] : i.objetivo
+      const nuevo = Math.max(0, Math.min(MAX_OBJETIVO, actual + delta))
+      const next = { ...prev }
+      if (nuevo === i.objetivo) delete next[i.legajo]; else next[i.legajo] = nuevo
+      return next
+    })
+  }
+  function deshacerAjuste(leg) { setAjustesObj(prev => { const n = { ...prev }; delete n[leg]; return n }) }
+  function cancelarAjustes() { setAjustesObj({}); setAjustesConfirm(null) }
+
+  // Totales calculados sobre el listado COMPLETO (no dependen de ningún filtro de pantalla).
+  // La capacidad es TEÓRICA (puestos por día × días reales del mes): no es la disponibilidad efectiva del personal.
+  function calcularResumenAjustes() {
+    const filas = rapidaLista
+      .filter(i => ajustesObj[i.legajo] != null && ajustesObj[i.legajo] !== i.objetivo)
+      .map(i => ({ ...i, nuevo: ajustesObj[i.legajo], dif: ajustesObj[i.legajo] - i.objetivo }))
+    const orig = rapidaLista.reduce((u, i) => u + i.objetivo, 0)
+    const agregadas = filas.filter(f => f.dif > 0).reduce((u, f) => u + f.dif, 0)
+    const descontadas = filas.filter(f => f.dif < 0).reduce((u, f) => u - f.dif, 0)
+    const diasMes = new Date(ANIO, MES, 0).getDate()
+    const lugaresPorDia = SECTORES_APP.reduce((u, sec) => u + TURNOS_LUGAR.reduce((a, t) => a + cupoSlot(sec, t), 0), 0)
+    const capacidad = diasMes * lugaresPorDia
+    const nuevo = orig + agregadas - descontadas
+    return { filas, orig, nuevo, modificados: filas.length, agregadas, descontadas, balance: agregadas - descontadas, balanceHoras: (agregadas - descontadas) * HORAS_TURNO, capacidad, lugaresPorDia, diasMes, margen: capacidad - nuevo }
+  }
+
+  async function abrirConfirmarAjustes() {
+    const r = calcularResumenAjustes()
+    if (r.filas.length === 0) return
+    const nuevosPorLeg = {}; r.filas.forEach(f => { nuevosPorLeg[f.legajo] = f.nuevo })
+    const rH = await avisosTopeHoras(r.filas.map(f => f.legajo), nuevosPorLeg)
+    if (rH.error) return alert('No se pudieron leer los objetivos de los otros destinos para controlar las 180 hs (' + rH.error + '). No se continuó.')
+    const filas = r.filas.map(f => {
+      const obs = []
+      if (f.yaAsignadas > f.nuevo) obs.push(`Tiene ${f.yaAsignadas} asignadas: queda ${f.yaAsignadas - f.nuevo} guardia${f.yaAsignadas - f.nuevo === 1 ? '' : 's'} excedente${f.yaAsignadas - f.nuevo === 1 ? '' : 's'} (no se elimina ninguna).`)
+      const pf = (puestoFijoReglas || []).find(x => normLegajo(x.legajo) === normLegajo(f.legajo))
+      if (pf) obs.push(`Puesto fijo en «${pf.sector}»: si ahí no hay lugar quedan pendientes.`)
+      ;(especiales || []).forEach(e => {
+        if (e.tipo === '24hs' && String(e.legajo1) === String(f.legajo)) obs.push('Marcado para 24 hs: ese caso especial no cambia.')
+        if (e.tipo === 'pareja' && (String(e.legajo1) === String(f.legajo) || String(e.legajo2) === String(f.legajo))) obs.push('Tiene pareja: la parte en pareja se limita al menor objetivo.')
+      })
+      if (rH.avisos[f.legajo]) obs.push(rH.avisos[f.legajo])
+      return { ...f, obs, difHoras: f.dif * HORAS_TURNO }
+    })
+    setAjustesConfirm({ ...r, filas })
+  }
+
+  // Guardado conjunto: UNA sola llamada transaccional. O se guardan TODOS los ajustes o NINGUNO. Nunca hay mensaje de éxito
+  // si el servidor no lo confirmó y la verificación posterior no coincide con lo pedido.
+  async function guardarAjustes() {
+    const c = ajustesConfirm
+    if (!c || ajustesGuardando) return
+    setAjustesGuardando(true)
+    try {
+      const items = c.filas.map(f => ({ legajo: f.legajo, cantidad: f.nuevo, modalidad: 'ordinaria', esperado_id: f.reglaId != null ? f.reglaId : null, esperado_cantidad: f.reglaId != null ? f.objetivo : null }))
+      const r = await guardarObjetivosTransaccional(items)
+      if (!r.ok) {
+        alert('⛔ No se guardó ningún ajuste.\n\n' + r.mensaje + (r.bloqueado ? '' : r.incierto ? '' : '\n\nLas cantidades anteriores siguen vigentes. Tus cambios siguen en pantalla: podés actualizar y reintentar.'))
+        if (r.incierto) { setAjustesConfirm(null); await cargarObjetivoFijo(); await cargarRapida() }
+        return
+      }
+      setAjustesObj({}); setAjustesConfirm(null)
+      await cargarObjetivoFijo()
+      await cargarRapida()
+      setRapidaMsg(`✓ Guardado y verificado: ${c.filas.length} ajuste${c.filas.length === 1 ? '' : 's'} de objetivo en ${APP_LUGAR} (${c.agregadas} agregada${c.agregadas === 1 ? '' : 's'}, ${c.descontadas} descontada${c.descontadas === 1 ? '' : 's'}; balance ${c.balance >= 0 ? '+' : '−'}${Math.abs(c.balance)}). No se asignó ni se quitó ninguna guardia.`)
+    } finally {
+      setAjustesGuardando(false)
+    }
   }
 
   async function quitarObjetivoFijo(id) {
-    await supabase.from('efectivo_objetivo_fijo').update({ activo: false }).eq('id', id)
+    const { error: errQuitar } = await supabase.from('efectivo_objetivo_fijo').update({ activo: false }).eq('id', id)
+    if (errQuitar) {
+      alert('No se pudo desactivar la cantidad fija: ' + (errQuitar.message || 'error desconocido') + '. No se cambió nada.')
+      return
+    }
     await cargarObjetivoFijo()
     await cargarRapida()
   }
@@ -1775,11 +2461,22 @@ export default function AdminApp() {
     const L = lugarDetectado
     const sectores = SECTORES_POR_LUGAR[L] || SECTORES_POR_LUGAR['HIGA']
     const prev = mesAnteriorDe(MES, ANIO)
-    const [{ data: turnosPrev }, { data: turnosAct }, { data: objetivoFijoData }] = await Promise.all([
+    const [rPrevR, rActR, rObjR] = await Promise.all([
       supabase.from('turnos').select('legajo').eq('mes', prev.mes).eq('anio', prev.anio).in('sector', sectores).limit(10000),
       supabase.from('turnos').select('legajo').eq('mes', MES).eq('anio', ANIO).in('sector', sectores).limit(10000),
       supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', L).eq('activo', true),
     ])
+    const errRapida = rPrevR.error || rActR.error || rObjR.error
+    if (errRapida) {
+      // Una lectura fallida NO es "no hay registros": no se arma ninguna lista y se bloquea la asignación.
+      lecturasOk.current.rapida = false
+      setRapidaLista([]); setRapidaNuevos([]); setRapidaCargando(false)
+      setRapidaMsg('⛔ No se pudieron leer las guardias o las cantidades fijas (' + errRapida.message + '). No se asigna ni se guarda nada. Tocá "Actualizar".')
+      return
+    }
+    lecturasOk.current.rapida = true
+    objetivosFirma.current = firmaObjetivos(rObjR.data)
+    const turnosPrev = rPrevR.data, turnosAct = rActR.data, objetivoFijoData = rObjR.data
     const countPrev = {}; (turnosPrev || []).forEach(t => { const k = normLegajo(t.legajo); countPrev[k] = (countPrev[k] || 0) + 1 })
     // "Cargó disponibilidad" se define acá EXACTAMENTE igual que en la grilla de Disponibilidad:
     // mismo estado 'disponibilidad', mismo criterio (al menos 1 día cargado). Antes esta pantalla
@@ -1795,17 +2492,29 @@ export default function AdminApp() {
     // ni se restan entre sí. También hace que un efectivo que cargó
     // disponibilidad pero no tuvo guardias el mes pasado (antes aparecía solo
     // en "nuevos", sin objetivo) pase a la lista principal con su cantidad fija.
-    const objetivoFijoPorLegajo = {}
-    ;(objetivoFijoData || []).forEach(r => { objetivoFijoPorLegajo[normLegajo(r.legajo)] = r.cantidad })
+    const objetivoFijoPorLegajo = {}   // modalidad ESPECIAL (la de siempre)
+    const ordIdPorLegajo = {}
+    const objetivoOrdPorLegajo = {}    // modalidad ORDINARIA (solo HIGA y desde enero 2027): reemplaza el número del mes anterior, sin prioridad ni excepciones
+    ;(objetivoFijoData || []).forEach(r => {
+      const k = normLegajo(r.legajo)
+      if (esFijaOrdinaria(r)) {
+        // Si por algún motivo hubiera dos activas para el mismo legajo, rige la más nueva (id mayor).
+        if (fijaOrdinariaVigente(MES, ANIO) && (ordIdPorLegajo[k] == null || r.id > ordIdPorLegajo[k])) { ordIdPorLegajo[k] = r.id; objetivoOrdPorLegajo[k] = r.cantidad }
+      }
+      else objetivoFijoPorLegajo[k] = r.cantidad
+    })
+    const objetivoDe = k => objetivoFijoPorLegajo[k] != null ? objetivoFijoPorLegajo[k] : objetivoOrdPorLegajo[k]
     const lista = efectivos
-      .filter(e => cargaron.has(normLegajo(e.legajo)) && ((countPrev[normLegajo(e.legajo)] || 0) > 0 || objetivoFijoPorLegajo[normLegajo(e.legajo)] != null))
+      .filter(e => cargaron.has(normLegajo(e.legajo)) && ((countPrev[normLegajo(e.legajo)] || 0) > 0 || objetivoDe(normLegajo(e.legajo)) != null))
       .map(e => {
-        const fijo = objetivoFijoPorLegajo[normLegajo(e.legajo)]
-        return { legajo: e.legajo, nombre: e.nombre, objetivo: fijo != null ? fijo : countPrev[normLegajo(e.legajo)], objetivoFijo: fijo != null, yaAsignadas: countAct[normLegajo(e.legajo)] || 0 }
+        const k = normLegajo(e.legajo)
+        const fijo = objetivoFijoPorLegajo[k]
+        const ord = fijo == null ? objetivoOrdPorLegajo[k] : undefined
+        return { legajo: e.legajo, nombre: e.nombre, objetivo: fijo != null ? fijo : (ord != null ? ord : countPrev[k]), objetivoFijo: fijo != null, objetivoOrdinario: ord != null, reglaId: ord != null ? ordIdPorLegajo[k] : null, hechasPrev: countPrev[k] || 0, yaAsignadas: countAct[k] || 0 }
       })
       .sort((a, b) => a.nombre.localeCompare(b.nombre))
     const nuevos = efectivos
-      .filter(e => cargaron.has(normLegajo(e.legajo)) && (countPrev[e.legajo] || 0) === 0 && objetivoFijoPorLegajo[normLegajo(e.legajo)] == null)
+      .filter(e => cargaron.has(normLegajo(e.legajo)) && (countPrev[e.legajo] || 0) === 0 && objetivoDe(normLegajo(e.legajo)) == null)
       .map(e => ({ legajo: e.legajo, nombre: e.nombre }))
       .sort((a, b) => a.nombre.localeCompare(b.nombre))
     // Referencia temporal (pedido del administrador): si se eligió "Incluir a todos", los que no tuvieron guardias el mes
@@ -1813,13 +2522,14 @@ export default function AdminApp() {
     // motor y las mismas reglas que al resto. No se guarda ninguna regla en la base.
     const refN = refOverride !== undefined ? refOverride : nuevosReferencia
     if (refN) {
-      const extra = nuevos.map(n => ({ legajo: n.legajo, nombre: n.nombre, objetivo: refN, objetivoFijo: false, referenciaTemporal: true, yaAsignadas: countAct[normLegajo(n.legajo)] || 0 }))
+      const extra = nuevos.map(n => ({ legajo: n.legajo, nombre: n.nombre, objetivo: refN, objetivoFijo: false, referenciaTemporal: true, hechasPrev: 0, yaAsignadas: countAct[normLegajo(n.legajo)] || 0 }))
       setRapidaNuevos([])
       setRapidaLista([...lista, ...extra].sort((a, b) => a.nombre.localeCompare(b.nombre)))
     } else {
       setRapidaNuevos(nuevos)
       setRapidaLista(lista)
     }
+    if (!lecturasOk.current.todo) setRapidaMsg('⛔ No se pudo leer toda la información de las guardias o la disponibilidad. No se asigna ni se guarda nada hasta que se pueda leer. Tocá "Actualizar".')
     setRapidaCargando(false)
   }
 
@@ -1900,17 +2610,25 @@ export default function AdminApp() {
 
   // Asigna a una lista de objetivos {legajo, objetivo} respetando descanso 12hs,
   // reparto espaciado, tope 180hs y máx 2 por slot. Mantiene la ocupación compartida.
-  async function procesarRapida(targets, legajos24hs = new Set(), legajosDoble = new Set(), legajosCantidadFija = null, soloBase = false, esExtra = false) {
+  async function procesarRapida(targets, legajos24hs = new Set(), legajosDoble = new Set(), legajosCantidadFija = null, soloBase = false, esExtra = false, legajosOrdinaria = new Set()) {
     const L = lugarDetectado
     const sectores = SECTORES_POR_LUGAR[L] || SECTORES_POR_LUGAR['HIGA']
     const turnosLugar = L === 'MODULAR' ? ['m', 't', 'n'] : ['d', 'n']
     const horasTurno = L === 'MODULAR' ? 8 : 12
     const MAX_HS = 180
 
-    const [dispAllRes, { data: turnosMes }] = await Promise.all([
-      fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&lugar=${L}`).then(r => r.json()),
-      supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', MES).eq('anio', ANIO).in('sector', sectores).limit(10000),
-    ])
+    // Toda lectura necesaria se controla: si alguna falla NO se asigna ni se guarda nada (nunca se toma una lectura fallida como "no hay registros").
+    const falloLectura = msg => ({ error: true, mensajeError: 'No se pudo leer la información necesaria (' + msg + '). No se asignó ni se guardó nada.', total: 0, reporte: [], conflictos: [], nuevos: [] })
+    let dispAllRes, turnosMesRes
+    try {
+      ;[dispAllRes, turnosMesRes] = await Promise.all([
+        fetch(`/api/admin-disponibilidad?mes=${MES}&anio=${ANIO}&lugar=${L}`).then(r => r.json()),
+        supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', MES).eq('anio', ANIO).in('sector', sectores).limit(10000),
+      ])
+    } catch (errLect) { return falloLectura(errLect?.message || 'sin conexión') }
+    if (!dispAllRes || dispAllRes.error || !Array.isArray(dispAllRes.data)) return falloLectura('disponibilidad: ' + ((dispAllRes && dispAllRes.error) || 'sin datos'))
+    if (turnosMesRes.error) return falloLectura('guardias del mes: ' + turnosMesRes.error.message)
+    const turnosMes = turnosMesRes.data
     const dispAll = dispAllRes.data
     // Un mismo legajo puede estar escrito distinto en cada lugar ("340741 " / "340741" / minúsculas). Para que el control de
     // cruces y de las 180 hs lo reconozca como la misma persona, todo se junta bajo el legajo tal como viene en esta tanda.
@@ -1938,9 +2656,10 @@ export default function AdminApp() {
                           : L === 'UPA'     ? [...sectoresModular, ...sectoresHIGA]
                           : [...sectoresModular, ...sectoresUPA]
 
-    const { data: turnosOtrosLugares } = await supabase
+    const { data: turnosOtrosLugares, error: errOtros1 } = await supabase
       .from('turnos').select('legajo, sector')
       .eq('mes', MES).eq('anio', ANIO).in('sector', sectoresOtros).limit(10000)
+    if (errOtros1) return falloLectura('guardias de los otros destinos: ' + errOtros1.message)
 
     ;(turnosOtrosLugares || []).forEach(t => {
       const hsT = sectoresModular.includes(t.sector) ? 8 : 12
@@ -1949,14 +2668,59 @@ export default function AdminApp() {
 
     // Cargar turnos de los DOS otros lugares (no solo del "hermano") para detectar
     // cruces de horario reales, no solo coincidencia de día.
-    const { data: turnosOtrosDetalle } = await supabase
+    const { data: turnosOtrosDetalle, error: errOtros2 } = await supabase
       .from('turnos').select('legajo, dia, turno, sector')
       .eq('mes', MES).eq('anio', ANIO).in('sector', sectoresOtros).limit(10000)
+    if (errOtros2) return falloLectura('detalle de los otros destinos: ' + errOtros2.message)
 
     function lugarDeSector(sector) {
       if (sectoresModular.includes(sector)) return 'MODULAR'
       if (sectoresUPA.includes(sector)) return 'UPA'
       return 'HIGA'
+    }
+
+    // REGLAS DE DESCANSO.
+    //  · Meses anteriores a enero 2027: queda exactamente el comportamiento que ya tenía el sistema (solo HIGA: 12 hs reales respecto de
+    //    UPA/MODULAR y del mes anterior/siguiente).
+    //  · Desde enero 2027 (reglas definitivas): entre destinos distintos se puede seguir sin descanso; en el MISMO destino se mantienen las 12 hs;
+    //    nunca superposición; máximo ABSOLUTO de 24 hs seguidas sumando los tres destinos; y 12 hs de descanso después de 24 hs seguidas.
+    //    Se calculan las cadenas completas con lo ya guardado en los tres destinos, el mes anterior y el siguiente, y lo que esta misma
+    //    operación ya fue armando.
+    const NUEVO = reglasDefinitivasVigentes(MES, ANIO)
+    const DESCANSO_MIN = 12 * 60
+    const rangosVecinos = {}   // (legado) legajo -> [rangos [s,e] de guardias del mes anterior/siguiente, ya en minutos del mes actual]
+    const vecinosIv = {}       // (definitivo) legajo -> [{s,e,lugar}] del mes anterior/siguiente
+    function intervalosDe(legajo) {
+      const out = []
+      ;(turnosPorLegajo[legajo] || []).forEach(a => { const r = rangoTurno(a.dia, a.turno, L); out.push({ s: r[0], e: r[1], lugar: L }) })
+      ;(turnosOtrosPorLegajo[legajo] || []).forEach(o => { const r = rangoTurno(o.dia, o.turno, o.lugarOrigen); out.push({ s: r[0], e: r[1], lugar: o.lugarOrigen }) })
+      ;(vecinosIv[legajo] || []).forEach(x => out.push(x))
+      return out
+    }
+    // ¿Se pueden agregar TODAS estas guardias juntas (una lista de {dia, turno} de este destino) sin romper el máximo de 24 hs seguidas,
+    // la superposición ni las 12 hs posteriores a 24 hs seguidas? (Vale para todos, también para especiales, 24 hs y dobles.)
+    function absolutaOkConjunto(legajo, lista) {
+      if (!NUEVO) return true
+      const cands = lista.map(x => { const r = rangoTurno(x.dia, x.turno, L); return { s: r[0], e: r[1], lugar: L } })
+      return reglaAbsolutaOk(intervalosDe(legajo), cands).ok
+    }
+    function descansoVecinosOk(legajo, dia, turno) {   // 12 hs en el MISMO destino respecto del mes anterior/siguiente
+      if (!NUEVO) return true
+      const r = rangoTurno(dia, turno, L)
+      return descansoMismoDestinoOk(vecinosIv[legajo] || [], [{ s: r[0], e: r[1], lugar: L }], L, DESCANSO_MISMO_DESTINO_MIN).ok
+    }
+    function descansoRealOk(legajo, dia, turno) {
+      if (NUEVO) {
+        const ex = intervalosDe(legajo)
+        const r = rangoTurno(dia, turno, L), c = [{ s: r[0], e: r[1], lugar: L }]
+        return reglaAbsolutaOk(ex, c).ok && descansoMismoDestinoOk(ex, c, L, DESCANSO_MISMO_DESTINO_MIN).ok
+      }
+      if (L !== 'HIGA') return true
+      const rc = rangoTurno(dia, turno, L)
+      const cerca = r => rc[0] < r[1] + DESCANSO_MIN && r[0] < rc[1] + DESCANSO_MIN
+      for (const o of (turnosOtrosPorLegajo[legajo] || [])) { if (cerca(rangoTurno(o.dia, o.turno, o.lugarOrigen))) return false }
+      for (const r of (rangosVecinos[legajo] || [])) { if (cerca(r)) return false }
+      return true
     }
 
     const turnosOtrosPorLegajo = {}
@@ -1982,6 +2746,28 @@ export default function AdminApp() {
       return turno === 'd' ? [base + 8 * 60, base + 20 * 60] : [base + 20 * 60, base + MIN_DIA + 8 * 60]
     }
     function seSuperponen(a, b) { return a[0] < b[1] && b[0] < a[1] }
+
+    if (L === 'HIGA' || NUEVO) {
+      const pm = mesAnteriorDe(MES, ANIO)
+      const sm = Number(MES) === 12 ? { mes: 1, anio: Number(ANIO) + 1 } : { mes: Number(MES) + 1, anio: Number(ANIO) }
+      const diasAnt = new Date(pm.anio, pm.mes, 0).getDate(), diasAct = new Date(ANIO, MES, 0).getDate()
+      const [rAntV, rSigV] = await Promise.all([
+        supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', pm.mes).eq('anio', pm.anio).limit(10000),
+        supabase.from('turnos').select('legajo, dia, turno, sector').eq('mes', sm.mes).eq('anio', sm.anio).limit(10000),
+      ])
+      if (rAntV.error || rSigV.error) return falloLectura('mes anterior/siguiente: ' + ((rAntV.error || rSigV.error).message))
+      const meter = (t, corr) => {
+        const d = parseInt(t.dia) + corr
+        if (d < -2 || d > diasAct + 3) return   // solo importan los días pegados al límite del mes
+        const k = kLeg(t.legajo)
+        const lg = lugarDeSector(t.sector)
+        const rg = rangoTurno(d, t.turno, lg)
+        if (!(d < -1 || d > diasAct + 2)) { if (!rangosVecinos[k]) rangosVecinos[k] = []; rangosVecinos[k].push(rg) }
+        if (NUEVO) { if (!vecinosIv[k]) vecinosIv[k] = []; vecinosIv[k].push({ s: rg[0], e: rg[1], lugar: lg }) }
+      }
+      ;(rAntV.data || []).forEach(t => meter(t, -diasAnt))
+      ;(rSigV.data || []).forEach(t => meter(t, diasAct))
+    }
 
     function conflictoOtroLugar(legajo, dia, turno) {
       const rangoCandidato = rangoTurno(dia, turno, L)
@@ -2024,6 +2810,7 @@ export default function AdminApp() {
         const manana = prev.find(a => a.dia === dia + 1)
         if (manana && turno === 'n' && manana.turno === 'd') return false
       }
+      if (!descansoRealOk(legajo, dia, turno)) return false // HIGA: 12 hs reales respecto de UPA/MODULAR y del mes anterior/siguiente
       return true
     }
 
@@ -2105,7 +2892,9 @@ export default function AdminApp() {
       if (!diasBloqueados24hs[legajo]) diasBloqueados24hs[legajo] = new Set()
       const costoDia = horasTurno * turnosLugar.length // 24hs siempre (2×12 o 3×8)
       let diasAsignados = 0
-      const metaDias = Math.floor(objetivo / turnosLugar.length)
+      // Se descuenta lo que ya tenía asignado (antes de esta operación): repetir "Asignar todos" nunca pasa del objetivo.
+      const existentes24 = (turnosPorLegajo[legajo] || []).length
+      const metaDias = Math.floor(Math.max(0, objetivo - existentes24) / turnosLugar.length)
 
       for (const dia of diasCandidatos) {
         if (diasAsignados >= metaDias) break
@@ -2118,6 +2907,10 @@ export default function AdminApp() {
           conflictos.push({ legajo, dia, turno: '24hs', lugarOrigen: conflicto.lugarOrigen, turnoOrigen: conflicto.turno, diaOrigen: conflicto.dia })
           continue
         }
+
+        // Reglas definitivas: la 24hs completa junto con lo que ya tiene (los tres destinos, mes anterior/siguiente) no puede pasar de 24 hs seguidas
+        if (!absolutaOkConjunto(legajo, turnosLugar.map(tk => ({ dia, turno: tk })))) continue
+        if (!descansoVecinosOk(legajo, dia, turnosLugar[0])) continue
 
         const sectoresDelDia = turnosLugar.map(tk => getSector24(dia, tk))
         if (sectoresDelDia.some(s => !s)) continue // no hay cupo de sector para completar el día entero
@@ -2132,7 +2925,7 @@ export default function AdminApp() {
         diasBloqueados24hs[legajo].add(dia + 1) // el día siguiente queda de descanso obligatorio
         diasAsignados++
       }
-      asignadasFase1[legajo] = diasAsignados * turnosLugar.length
+      asignadasFase1[legajo] = (asignadasFase1[legajo] || 0) + diasAsignados * turnosLugar.length
     }
 
     // ===== Fase 1.25: doble turno (solo MODULAR) — Mañana+Tarde o Tarde+Noche seguidas
@@ -2155,7 +2948,8 @@ export default function AdminApp() {
         if (!diasBloqueadosDoble[legajo]) diasBloqueadosDoble[legajo] = new Set()
         const costoDia = horasTurno * 2 // 16hs
         let diasAsignados = 0
-        const metaDias = Math.floor(objetivo / 2)
+        const existentesDoble = (turnosPorLegajo[legajo] || []).length
+        const metaDias = Math.floor(Math.max(0, objetivo - existentesDoble) / 2)
 
         for (const dia of diasCandidatos) {
           if (diasAsignados >= metaDias) break
@@ -2166,7 +2960,8 @@ export default function AdminApp() {
           const dispDia = dmap[dia] || ''
           const par = PARES_DOBLE.find(([t1, t2]) =>
             dispDia.includes(t1) && dispDia.includes(t2) &&
-            cumpleDescanso(legajo, dia, t1) && cumpleDescanso(legajo, dia, t2)
+            cumpleDescanso(legajo, dia, t1) && cumpleDescanso(legajo, dia, t2) &&
+            absolutaOkConjunto(legajo, [{ dia, turno: t1 }, { dia, turno: t2 }])   // el doble turno junto no puede pasar de 24 hs seguidas con lo que ya tiene
           )
           if (!par) continue
 
@@ -2215,7 +3010,11 @@ export default function AdminApp() {
       if (fijoPorLegajo[normLegajo(a)] || fijoPorLegajo[normLegajo(b)]) continue
       yaEmparejado.add(a); yaEmparejado.add(b)
 
-      const metaPareja = Math.min(objetivoPorLegajo[a], objetivoPorLegajo[b])
+      // Lo que cada uno ya tiene (de antes y de las fases anteriores de esta operación) se descuenta: repetir "Asignar todos" no se pasa del objetivo.
+      const metaPareja = Math.min(
+        Math.max(0, objetivoPorLegajo[a] - (turnosPorLegajo[a] || []).length),
+        Math.max(0, objetivoPorLegajo[b] - (turnosPorLegajo[b] || []).length)
+      )
       const dmapA = dispMap[normLegajo(a)] || {}
       const dmapB = dispMap[normLegajo(b)] || {}
       const diasComunes = Object.keys(dmapA).map(d => parseInt(d)).filter(d => dmapB[d]).sort((x, y) => x - y)
@@ -2329,9 +3128,14 @@ export default function AdminApp() {
     function completarConAmbos(P, relajado) {
       if (L === 'MODULAR') return
       if (fijoPorLegajo[normLegajo(P)]) return
+      // Cantidad fija ORDINARIA: «Ambos» no autoriza a darle día y noche seguidas (24 hs) para llegar al número.
+      if (legajosOrdinaria && legajosOrdinaria.has(P)) return
       // A los de cantidad fija se les cumple aunque estén en Casos especiales; al resto no se les toca lo especial.
       const esFijoCant = !!(legajosCantidadFija && legajosCantidadFija.has(P))
       if (!esFijoCant && (legajos24hs.has(P) || legajosDoble.has(P) || especialesAmb.has(String(P)))) return
+      // Reglas definitivas: «Ambos» es disponibilidad para cualquiera de los dos turnos, NO autoriza por sí solo 24 hs seguidas.
+      // Solo la cantidad fija ESPECIAL conserva esta excepción (y siempre dentro del máximo absoluto de 24 hs).
+      if (NUEVO && !esFijoCant) return
       const unifP = tipoDe(P) === 'Uniformado'
       const libre = (dia, t) => sectores.find(x => (ocupacion[dia + '-' + t + '-' + x] || 0) < cupoSlot(x, t)) || null
       while ((turnosPorLegajo[P] || []).length < (objetivoPorLegajo[P] ?? 0) && (hsMap[P] || 0) + horasTurno <= MAX_HS) {
@@ -2352,6 +3156,8 @@ export default function AdminApp() {
           const sinDescanso = !!((mananaP && mananaP.turno === 'd') || (ayer && ayer.turno === 'n'))
           if (!relajado && sinDescanso) continue
           if (conflictoOtroLugar(P, dia, t1)) continue
+          if (!absolutaOkConjunto(P, [{ dia, turno: t1 }])) continue
+          if (!relajado && !(NUEVO ? descansoVecinosOk(P, dia, t1) : descansoRealOk(P, dia, t1))) continue
           const sec = libre(dia, t1)
           if (!sec) continue
           const c = bal3b[dia + '-' + t1]
@@ -2372,6 +3178,7 @@ export default function AdminApp() {
             for (const tk of turnosLugar) {
               if (!(dmapP[dia] || '').includes(tk)) continue
               if (conflictoOtroLugar(P, dia, tk)) continue
+              if (!absolutaOkConjunto(P, [{ dia, turno: tk }])) continue
               const sec = libre(dia, tk)
               if (!sec) continue
               const normal = cumpleDescanso(P, dia, tk)
@@ -2547,6 +3354,7 @@ export default function AdminApp() {
           const manana = prev.find(a => a.dia === dia + 1)
           if (manana && t === 'n' && manana.turno === 'd') return false
         }
+        if (!descansoRealOk(leg, dia, t)) return false // HIGA: 12 hs reales respecto de UPA/MODULAR y del mes anterior/siguiente
         return true
       }
       const quitarDe = (leg, dia, t) => { turnosPorLegajo[leg] = (turnosPorLegajo[leg] || []).filter(a => !(a.dia === dia && a.turno === t)) }
@@ -2758,14 +3566,16 @@ export default function AdminApp() {
     }
 
     // Última barrera: si en este instante alguna quedó cruzada con otro lugar, NO se guarda y se informa.
-    const bloqueadasFinal = await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO)
+    let bloqueadasFinal
+    try { bloqueadasFinal = await quitarCrucesAntesDeGuardar(nuevos, MES, ANIO) } catch (errBarrera) { return falloLectura(errBarrera?.message || 'barrera de validación') }
     bloqueadasFinal.forEach(b => {
-      conflictos.push({ legajo: b.legajo, dia: b.dia, turnoOrigen: b.turnoO, lugarOrigen: b.lugarO, diaOrigen: b.diaO })
+      conflictos.push({ legajo: b.legajo, dia: b.dia, turnoOrigen: b.turnoO, lugarOrigen: b.lugarO, diaOrigen: b.diaO, motivo: b.motivo })
       const r = reporte.find(x => normLegajo(x.legajo) === normLegajo(b.legajo)); if (r && r.asignadas > 0) r.asignadas--
     })
-    for (let i = 0; i < nuevos.length; i += 100) {
-      const { error } = await supabase.from('turnos').insert(nuevos.slice(i, i + 100))
-      if (error) { alert('❌ Error guardando guardias: ' + error.message + '\n\nEs posible que no se hayan guardado todas. Revisá antes de seguir.'); return { total: 0, reporte, conflictos, error: true } }
+    // Un solo pedido con TODAS las guardias: o se guardan todas o no se guarda ninguna (no quedan asignaciones a medias).
+    if (nuevos.length > 0) {
+      const { error } = await supabase.from('turnos').insert(nuevos)
+      if (error) return { total: 0, reporte: [], conflictos, nuevos: [], error: true, mensajeError: 'Error guardando guardias: ' + error.message + '. No se guardó ninguna guardia de esta operación. Actualizá la pantalla para ver el estado real.' }
     }
     // Motivo por el que cada efectivo que no llegó a su número se quedó corto (para el aviso final).
     reporte.forEach(r => {
@@ -2801,12 +3611,28 @@ export default function AdminApp() {
       else if (!partes.length) partes.push('ya usó todos sus días cargados (una guardia por día)')
       r.motivo = partes.join('; ')
     })
-    return { total: nuevos.length, reporte, conflictos, sinUniformado, excepciones, nuevos: nuevos.map(g => ({ legajo: g.legajo, dia: g.dia, turno: g.turno, sector: g.sector })) }
+    return { total: nuevos.length, reporte, conflictos, sinUniformado, excepciones, vigiaTexto: resumenVigia(bloqueadasFinal, leg => nombreCompleto(leg), { soloAvisos: true }), nuevos: nuevos.map(g => ({ legajo: g.legajo, dia: g.dia, turno: g.turno, sector: g.sector })) }
   }
 
+  // Antes de asignar se vuelven a leer las cantidades fijas vigentes: si otra sesión administrativa las modificó, NO se asigna con números
+  // desactualizados (se recarga la pantalla y se avisa).
+  async function objetivosVigentesOk() {
+    const { data, error } = await supabase.from('efectivo_objetivo_fijo').select('*').eq('lugar', lugarDetectado).eq('activo', true)
+    if (error) { alert('⛔ No se pudieron verificar las cantidades fijas vigentes (' + error.message + '). No se asignó nada.'); return false }
+    if (objetivosFirma.current === null || firmaObjetivos(data) !== objetivosFirma.current) {
+      alert('⛔ Las cantidades fijas cambiaron desde otra sesión (o desde otra pantalla) después de que cargaste esta lista. Para no asignar con números desactualizados, se recargó la lista: revisá las cantidades y volvé a intentar. No se asignó nada.')
+      await cargarRapida()
+      return false
+    }
+    return true
+  }
   async function asignarUnoRapida(item) {
+    if (!Object.values(lecturasOk.current).every(Boolean)) { alert('⛔ No se pudo leer toda la información necesaria (cantidades fijas, casos especiales o guardias). No se asignó nada. Tocá "Actualizar" y volvé a intentar.'); return }
     setRapidaProcesando(true); setRapidaMsg(null)
-    const { reporte, conflictos, excepciones = [] } = await procesarRapida([{ legajo: item.legajo, objetivo: item.objetivo }], rapida24hs, rapidaDoble, item.objetivoFijo ? new Set([item.legajo]) : null)
+    if (!(await objetivosVigentesOk())) { setRapidaProcesando(false); return }
+    const resUno = await procesarRapida([{ legajo: item.legajo, objetivo: item.objetivo }], rapida24hs, rapidaDoble, item.objetivoFijo ? new Set([item.legajo]) : null, false, false, item.objetivoOrdinario ? new Set([item.legajo]) : new Set())
+    if (resUno.error) { setRapidaProcesando(false); alert('⛔ ' + (resUno.mensajeError || 'No se pudo completar la operación.')); await cargarTodo(lugarDetectado); await cargarRapida(); return }
+    const { reporte, conflictos, excepciones = [] } = resUno
     await cargarTodo(lugarDetectado); await cargarRapida()
     const r = reporte[0]
     const nombre = (efectivos.find(e => e.legajo === item.legajo)?.nombre || item.legajo).split(',')[0]
@@ -2817,23 +3643,28 @@ export default function AdminApp() {
     if (totalU < r.objetivo && r.motivo) m += `\nMotivo: ${r.motivo}.`
     if (conflictos.length) {
       m += `\n\n⚠ ${conflictos.length} día(s) no se asignaron por cruce de horario con otro lugar:\n` +
-        conflictos.map(c => `   • Día ${c.dia}: ya tiene turno "${c.turnoOrigen}" en ${c.lugarOrigen} (día ${c.diaOrigen})`).join('\n')
+        conflictos.map(c => `   • Día ${c.dia}: ${c.motivo ? c.motivo : `ya tiene turno "${c.turnoOrigen}" en ${c.lugarOrigen} (día ${c.diaOrigen})`}`).join('\n')
     }
+    if (resUno.vigiaTexto) m += `\n\n${resUno.vigiaTexto}`
     setRapidaProcesando(false); alert(m)
   }
 
   async function asignarTodosRapida() {
     if (rapidaLista.length === 0) return
+    if (!Object.values(lecturasOk.current).every(Boolean)) { alert('⛔ No se pudo leer toda la información necesaria (cantidades fijas, casos especiales o guardias). No se asignó nada. Tocá "Actualizar" y volvé a intentar.'); return }
     const aviso24hs = rapida24hs.size > 0 ? `\n\n${rapida24hs.size} marcado(s) para guardias de 24hs.` : ''
     const avisoDoble = rapidaDoble.size > 0 ? `\n${rapidaDoble.size} marcado(s) para doble turno.` : ''
     // Se asigna EXACTAMENTE lo del mes anterior (o la cantidad fija / casos especiales). No se suman guardias de más.
     const listaAsignar = rapidaLista
     if (!confirm(`¿Asignar a ${listaAsignar.length} efectivos?${aviso24hs}${avisoDoble}`)) return
     setRapidaProcesando(true); setRapidaMsg(null)
+    if (!(await objetivosVigentesOk())) { setRapidaProcesando(false); return }
     const baseDe = {}
     rapidaLista.forEach(i => { baseDe[i.legajo] = i.objetivo })
     const setFijos = new Set(listaAsignar.filter(i => i.objetivoFijo).map(i => i.legajo))
-    const etapa1 = await procesarRapida(listaAsignar.map(i => ({ legajo: i.legajo, objetivo: baseDe[i.legajo] ?? i.objetivo })), rapida24hs, rapidaDoble, setFijos, true)
+    const setOrdinarias = new Set(listaAsignar.filter(i => i.objetivoOrdinario).map(i => i.legajo))
+    const etapa1 = await procesarRapida(listaAsignar.map(i => ({ legajo: i.legajo, objetivo: baseDe[i.legajo] ?? i.objetivo })), rapida24hs, rapidaDoble, setFijos, true, false, setOrdinarias)
+    if (etapa1.error) { setRapidaProcesando(false); alert('⛔ ' + (etapa1.mensajeError || 'No se pudo completar la operación.')); await cargarTodo(lugarDetectado); await cargarRapida(); return }
     const etapa2 = { total: 0, conflictos: [], nuevos: [], sinUniformado: [] } // ya no hay etapa de guardias de más
     const total = etapa1.total + etapa2.total
     const reporte = etapa1.reporte
@@ -2846,10 +3677,11 @@ export default function AdminApp() {
     // Verificación: ¿cuántos días del mes quedaron con turnos asignados?
     const sectoresV = SECTORES_POR_LUGAR[lugarDetectado] || SECTORES_POR_LUGAR['HIGA']
     const diasMes = new Date(ANIO, MES, 0).getDate()
-    const { data: verificacion } = await supabase
+    const { data: verificacion, error: errVerif } = await supabase
       .from('turnos').select('dia, legajo, turno')
       .eq('mes', MES).eq('anio', ANIO)
       .in('sector', sectoresV).limit(10000)
+    if (errVerif) { setRapidaProcesando(false); alert('✓ Se asignaron ' + total + ' guardias, pero no se pudo leer la verificación final (' + errVerif.message + '). Tocá "Actualizar" para ver el estado real.'); return }
     // Quiénes quedaron con MÁS guardias de las que les tocaban (mes anterior o cantidad fija), sin importar de qué etapa vengan.
     const finalPorLeg = {}
     ;(verificacion || []).forEach(t => { const k = normLegajo(t.legajo); (finalPorLeg[k] = finalPorLeg[k] || []).push(t) })
@@ -2907,13 +3739,14 @@ export default function AdminApp() {
       if (sinUniformado.length > 15) m += `\n   …y ${sinUniformado.length - 15} más.`
     }
     if (conflictos.length) {
-      m += `\n\n⚠ ${conflictos.length} guardia(s) NO se asignaron por cruce de horario con otro lugar:\n` +
+      m += `\n\n⚠ ${conflictos.length} guardia(s) NO se asignaron por cruce de horario o por las reglas de descanso / máximo de 24 hs seguidas:\n` +
         conflictos.slice(0, 15).map(c => {
           const n = (efectivos.find(e => e.legajo === c.legajo)?.nombre || c.legajo).split(',')[0]
-          return `   • ${n} - Día ${c.dia}: ya tiene turno "${c.turnoOrigen}" en ${c.lugarOrigen} (día ${c.diaOrigen})`
+          return `   • ${n} - Día ${c.dia}: ${c.motivo ? c.motivo : `ya tiene turno "${c.turnoOrigen}" en ${c.lugarOrigen} (día ${c.diaOrigen})`}`
         }).join('\n')
       if (conflictos.length > 15) m += `\n   …y ${conflictos.length - 15} más.`
     }
+    if (etapa1.vigiaTexto) m += `\n\n${etapa1.vigiaTexto}`
     setRapidaProcesando(false); alert(m)
   }
 
@@ -2940,15 +3773,53 @@ export default function AdminApp() {
     } catch(e) { alert('Error: ' + e.message) }
   }
 
+  // Texto de «error de base» claro para el administrador (las reglas de la base tienen códigos POLAD:...).
+  function describirErrorTurnos(error) {
+    const m = String((error && error.message) || error || '')
+    const mm = m.match(/POLAD:([A-Z0-9_]+):?([^\n]*)/)
+    if (!mm) return m
+    const det = (mm[2] || '').trim()
+    const txt = { SUPERPOSICION: 'la base rechazó la guardia: se superpone en horario real con otra guardia de la misma persona', CADENA_24H: 'la base rechazó la guardia: superaría las 24 hs consecutivas sumando los tres destinos', DESCANSO_POST_24H: 'la base rechazó la guardia: no respeta las 12 hs de descanso obligatorio posteriores a 24 hs seguidas', TOPE_180H: 'la base rechazó la guardia: superaría el tope de 180 hs mensuales sumando los tres destinos', CAMBIO_SIMULTANEO: 'otra persona modificó estas guardias mientras trabajabas', INTERCAMBIO_INVALIDO: 'el intercambio no es válido' }[mm[1]]
+    return (txt || m) + (det ? ` (${det})` : '')
+  }
+  // DISPONIBILIDAD OBLIGATORIA (desde enero 2027): nadie puede recibir una guardia en un día y turno que NO ofreció en ESTE destino. No hay «igual».
+  // Se lee SIEMPRE de nuevo desde la base; si la lectura falla, se detiene la operación. Antes de enero 2027 se conserva el aviso con confirmación.
+  async function disponibilidadObligatoria(legajo, dia, turno, mes, anio) {
+    if (!reglasDefinitivasVigentes(mes, anio)) return null
+    let j = null
+    try { j = await fetch(`/api/admin-disponibilidad?mes=${mes}&anio=${anio}&dia=${parseInt(dia)}&lugar=${lugarDetectado}`).then(r => r.json()) } catch (e) { j = { error: String((e && e.message) || e) } }
+    if (!j || j.error || !Array.isArray(j.data)) return { lectura: true, texto: 'no se pudo leer su disponibilidad (' + ((j && j.error) || 'sin respuesta') + ')' }
+    const ofrecidos = j.data.filter(d => normLegajo(d.legajo) === normLegajo(legajo)).map(d => d.turno || '').join('')
+    const turnoLabel = TURNOS_INFO.find(x => x.key === turno)?.label || turno
+    if (!ofrecidos) return { texto: `no cargó disponibilidad para el día ${parseInt(dia)} en ${lugarDetectado}` }
+    if (!ofrecidos.includes(turno)) return { texto: `cargó disponibilidad para el día ${parseInt(dia)} en ${lugarDetectado}, pero no para "${turnoLabel}"` }
+    return null
+  }
+  function textoBloqueoDisponibilidad(nombre, b, accion) {
+    return b.lectura
+      ? `⛔ No se pudo leer la disponibilidad — no se ${accion}\n\n${nombre}: ${b.texto}.\n\nNo se guardó nada.`
+      : `⛔ SIN DISPONIBILIDAD — no se ${accion}\n\n${nombre} ${b.texto}.\n\nSolo se puede asignar a quien ofreció ese día y turno en este destino.`
+  }
   async function handleGuardarEdicion(t) {
-    const cruce = await buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id)
+    const avs = []
+    {
+      // Si cambia la persona o el turno, la nueva combinación (persona + día + turno) debe estar ofrecida en este destino.
+      const orig = todosLosTurnos.find(x => x.id === t.id)
+      if (!orig || normLegajo(orig.legajo) !== normLegajo(t.legajo) || orig.turno !== t.turno) {
+        const b = await disponibilidadObligatoria(t.legajo, t.dia, t.turno, MES, ANIO)
+        if (b) { alert(textoBloqueoDisponibilidad(efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo, b, 'guardó')); return }
+      }
+    }
+    const cruce = await buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: excepcionDescansoDe(t.legajo), avisos: avs })
     if (cruce) {
       const nombre = efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo
-      alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ya tiene un turno "${cruce.turno}" en ${cruce.lugar} el día ${cruce.dia} (${cruce.sector}), que se superpone en horario real con este turno.\n\nUna misma persona no puede tener guardias cruzadas entre lugares.`)
+      alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ${textoCruce(cruce)}.\n\nNo se guardó nada.`)
       return
     }
-    await supabase.from('turnos').update({ legajo: t.legajo, turno: t.turno, sector: t.sector }).eq('id', t.id)
+    const { error: errEd } = await supabase.from('turnos').update({ legajo: t.legajo, turno: t.turno, sector: t.sector }).eq('id', t.id)
+    if (errEd) { alert('❌ No se guardó: ' + describirErrorTurnos(errEd)); return }
     setModalTurno(null); await cargarTodo()
+    if (avs.length) alert(avs.map(a => a.texto).join('\n\n'))
   }
   // Sacar guardias de UN efectivo desde su tarjeta (vista Disponibilidad). Borra solo esas filas de `turnos`;
   // como el cronograma, las planillas a imprimir y la pantalla del efectivo leen de esa misma tabla,
@@ -2957,32 +3828,14 @@ export default function AdminApp() {
   async function revisarCruces() {
     setRevisandoCruces(true)
     try {
-      const [{ data: todos, error }, { data: efs }] = await Promise.all([
-        supabase.from('turnos').select('id, legajo, dia, turno, sector').eq('mes', MES).eq('anio', ANIO).limit(10000),
-        supabase.from('efectivos').select('legajo, nombre').limit(5000)
-      ])
-      if (error) { alert('❌ No se pudo revisar: ' + error.message); return }
+      // Lee los TRES destinos (mes anterior, actual y siguiente). Si una lectura falla se informa: nunca se muestra "sin coincidencias" por error.
+      const vent = await leerTurnosVentana(MES, ANIO)
+      if (vent.error) { alert('❌ No se pudo revisar: ' + vent.error); return }
+      const { data: efs, error: errEf } = await supabase.from('efectivos').select('legajo, nombre').limit(5000)
+      if (errEf) { alert('❌ No se pudo leer el personal: ' + errEf.message); return }
       const nombres = {}
-      ;(efs || []).forEach(e => { if (!nombres[normLegajo(e.legajo)]) nombres[normLegajo(e.legajo)] = e.nombre })
-      const porPersona = {}
-      ;(todos || []).forEach(t => { const k = normLegajo(t.legajo); (porPersona[k] = porPersona[k] || []).push(t) })
-      const nt = t => ({ d: 'día', n: 'noche', m: 'mañana', t: 'tarde' }[t] || t)
-      const lineas = []
-      Object.keys(porPersona).forEach(k => {
-        const l = porPersona[k]
-        const par = new Set()
-        for (let i = 0; i < l.length; i++) for (let j = i + 1; j < l.length; j++) {
-          const a = l[i], b = l[j]
-          const la = lugarDeSectorGlobal(a.sector), lb = lugarDeSectorGlobal(b.sector)
-          if (la === lb) continue
-          if (seSuperponenGlobal(rangoTurnoGlobal(parseInt(a.dia), a.turno, la), rangoTurnoGlobal(parseInt(b.dia), b.turno, lb))) {
-            par.add(`día ${a.dia} ${nt(a.turno)} en ${la} ↔ día ${b.dia} ${nt(b.turno)} en ${lb}`)
-          }
-        }
-        if (par.size) lineas.push(`• ${nombres[k] || k} (${k}): ${[...par].join('; ')}`)
-      })
-      if (lineas.length === 0) alert(`✓ Sin cruces entre lugares en ${NOMBRE_MES}.`)
-      else alert(`⚠ ${lineas.length} efectivo(s) con guardias cruzadas en ${NOMBRE_MES}:\n\n${lineas.join('\n')}\n\nPara corregir: en la tarjeta del efectivo (Disponibilidad) sacá una de las dos guardias con "sacar guardias".`)
+      ;(efs || []).forEach(e => { const k = normLegajo(e.legajo); if (!nombres[k]) nombres[k] = e.nombre })
+      setInformeVigia({ filas: armarInformeVigia(vent, nombres, MES, ANIO), mes: NOMBRE_MES, filtro: '' })
     } finally { setRevisandoCruces(false) }
   }
   async function quitarGuardiasSeleccionadas(legajo) {
@@ -3015,16 +3868,29 @@ export default function AdminApp() {
     if (error) { alert('❌ Error eliminando: ' + error.message); return }
     setModalTurno(null); await cargarTodo()
   }
+  // Excepciones AUTORIZADAS al descanso de 12 hs del mismo destino: 24 hs, doble turno o cantidad fija ESPECIAL (nunca superan el máximo absoluto de 24 hs seguidas).
+  function excepcionDescansoDe(legajo) {
+    const k = normLegajo(legajo)
+    return (especiales || []).some(e => (e.tipo === '24hs' || e.tipo === 'doble') && normLegajo(e.legajo1) === k) ||
+      (objetivoReglas || []).some(r => normLegajo(r.legajo) === k && r.activo !== false && !esFijaOrdinaria(r))
+  }
+
   async function handleAgregarTurno(n) {
-    const cruce = await buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null)
+    const avs = []
+    {
+      const b = await disponibilidadObligatoria(n.legajo, n.dia, n.turno, n.mes, n.anio)
+      if (b) { alert(textoBloqueoDisponibilidad(efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo, b, 'guardó')); return }
+    }
+    const cruce = await buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: excepcionDescansoDe(n.legajo), avisos: avs })
     if (cruce) {
       const nombre = efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo
-      alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ya tiene un turno "${cruce.turno}" en ${cruce.lugar} el día ${cruce.dia} (${cruce.sector}), que se superpone en horario real con este turno.\n\nUna misma persona no puede tener guardias cruzadas entre lugares.`)
+      alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ${textoCruce(cruce)}.\n\nNo se guardó nada.`)
       return
     }
     const { error } = await supabase.from('turnos').insert([n])
-    if (error) { alert('❌ Error guardando: ' + error.message); return }
+    if (error) { alert('❌ Error guardando: ' + describirErrorTurnos(error)); return }
     setModalTurno(null); await cargarTodo()
+    if (avs.length) alert(avs.map(a => a.texto).join('\n\n'))
   }
 
   // Arrastrar y soltar en Edición manual: mover (o intercambiar) un
@@ -3060,6 +3926,7 @@ export default function AdminApp() {
   // por una carga que está en curso.
   function chequearDisponibilidadTurno(legajo, turnoDestino) {
     if (dispDelDia.dia !== filtroDia) return null
+    if (dispDelDia.error) return 'no se pudo leer su disponibilidad (error de lectura): no se puede verificar'
     const entrada = (dispDelDia.data || []).find(d => normLegajo(d.legajo) === normLegajo(legajo))
     const turnoLabel = TURNOS_INFO.find(t => t.key === turnoDestino)?.label || turnoDestino
     if (!entrada) return `no cargó disponibilidad para el día ${filtroDia}`
@@ -3077,33 +3944,57 @@ export default function AdminApp() {
       if (ocupante.id === origenItem.id) return
       const nombreOrigen = nombreCompleto(origenItem.legajo)
       const nombreOcupante = nombreCompleto(ocupante.legajo)
+      const avsDrop = []
       const [cruceOrigen, cruceOcupante] = await Promise.all([
-        buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id),
-        buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id),
+        buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsDrop }),
+        buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id, { excepcionMismoDestino: excepcionDescansoDe(ocupante.legajo), avisos: avsDrop }),
       ])
-      const dispOrigen = chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
-      const dispOcupante = chequearDisponibilidadTurno(ocupante.legajo, origenItem.turno)
+      const estricto = reglasDefinitivasVigentes(MES, ANIO)
+      const dispOrigen = estricto ? null : chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
+      const dispOcupante = estricto ? null : chequearDisponibilidadTurno(ocupante.legajo, origenItem.turno)
+      if (estricto) {
+        // Cada uno pasa al turno del otro: si el turno cambia, debe haberlo ofrecido ese día en este destino (sin «intercambiar igual»).
+        const [bO, bC] = await Promise.all([
+          origenItem.turno !== destino.turno ? disponibilidadObligatoria(origenItem.legajo, filtroDia, destino.turno, MES, ANIO) : null,
+          ocupante.turno !== origenItem.turno ? disponibilidadObligatoria(ocupante.legajo, filtroDia, origenItem.turno, MES, ANIO) : null,
+        ])
+        if (bO || bC) {
+          const pb = []
+          if (bO) pb.push(`${nombreOrigen}: ${bO.texto}.`)
+          if (bC) pb.push(`${nombreOcupante}: ${bC.texto}.`)
+          alert(`⛔ ${(bO && bO.lectura) || (bC && bC.lectura) ? 'No se pudo leer la disponibilidad' : 'SIN DISPONIBILIDAD'} — no se intercambió\n\n${pb.join('\n')}\n\nNo se guardó nada.`)
+          return
+        }
+      }
       if (cruceOrigen || cruceOcupante) {
         const pc = []
-        if (cruceOrigen) pc.push(`${nombreOrigen}: ya tiene "${cruceOrigen.turno}" en ${cruceOrigen.lugar} (${cruceOrigen.sector}) el día ${cruceOrigen.dia}.`)
-        if (cruceOcupante) pc.push(`${nombreOcupante}: ya tiene "${cruceOcupante.turno}" en ${cruceOcupante.lugar} (${cruceOcupante.sector}) el día ${cruceOcupante.dia}.`)
+        if (cruceOrigen) pc.push(`${nombreOrigen}: ${textoCruce(cruceOrigen)}.`)
+        if (cruceOcupante) pc.push(`${nombreOcupante}: ${textoCruce(cruceOcupante)}.`)
         alert(`⛔ CRUCE DE HORARIO — no se intercambió\n\n${pc.join('\n')}`)
         return
       }
       if (dispOrigen || dispOcupante) {
         const partes = []
-        if (cruceOrigen) partes.push(`${nombreOrigen}: ya tiene "${cruceOrigen.turno}" en ${cruceOrigen.lugar} (${cruceOrigen.sector}) el día ${cruceOrigen.dia}.`)
-        if (cruceOcupante) partes.push(`${nombreOcupante}: ya tiene "${cruceOcupante.turno}" en ${cruceOcupante.lugar} (${cruceOcupante.sector}) el día ${cruceOcupante.dia}.`)
+        if (cruceOrigen) partes.push(`${nombreOrigen}: ${textoCruce(cruceOrigen)}.`)
+        if (cruceOcupante) partes.push(`${nombreOcupante}: ${textoCruce(cruceOcupante)}.`)
         if (dispOrigen) partes.push(`${nombreOrigen}: ${dispOrigen}.`)
         if (dispOcupante) partes.push(`${nombreOcupante}: ${dispOcupante}.`)
         const ok = confirm(`⚠ ATENCIÓN\n\n${partes.join('\n')}\n\n¿Intercambiar igual?`)
         if (!ok) return
       }
-      const [{ error: e1 }, { error: e2 }] = await Promise.all([
-        supabase.from('turnos').update({ sector: destino.sector, turno: destino.turno }).eq('id', origenItem.id),
-        supabase.from('turnos').update({ sector: origenItem.sector, turno: origenItem.turno }).eq('id', ocupante.id),
-      ])
-      if (e1 || e2) { alert('❌ Error al intercambiar: ' + (e1?.message || e2?.message)); return }
+      // Intercambio ATÓMICO en la base: las dos modificaciones o ninguna (y verifica que nadie las haya cambiado mientras tanto).
+      // Si falta instalar la función SQL, NO se hace el intercambio con dos actualizaciones sueltas.
+      const { error: errSwap } = await supabase.rpc('polad_intercambiar_turnos', {
+        p_id_a: origenItem.id, p_sector_a: origenItem.sector, p_turno_a: origenItem.turno,
+        p_id_b: ocupante.id, p_sector_b: ocupante.sector, p_turno_b: ocupante.turno,
+      })
+      if (errSwap) {
+        const m = String(errSwap.message || '')
+        if (/does not exist|no existe|not found|Could not find|PGRST202|42883/i.test(m + ' ' + (errSwap.code || ''))) alert('⛔ Falta instalar el SQL de reglas de guardias (polad_intercambiar_turnos). No se intercambió nada.')
+        else alert('❌ No se intercambió nada: ' + describirErrorTurnos(errSwap))
+        await cargarTodo(); return
+      }
+      if (avsDrop.length) { await cargarTodo(); alert(avsDrop.map(a => a.texto).join('\n\n')); return }
     } else {
       // Mover a un puesto vacío (o con lugar todavía, si el cupo es >1) — respeta el cupo del destino.
       const ocupadosDestino = todosLosTurnos.filter(t => t.dia === filtroDia && t.turno === destino.turno && t.sector === destino.sector).length
@@ -3111,22 +4002,29 @@ export default function AdminApp() {
         alert(`⛔ No hay cupo disponible en ${destino.sector} / ${TURNOS_INFO.find(t => t.key === destino.turno)?.label || destino.turno}.`)
         return
       }
-      const cruce = await buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id)
-      const dispAviso = chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
+      const avsMov = []
+      const cruce = await buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsMov })
+      const estrictoMov = reglasDefinitivasVigentes(MES, ANIO)
+      const dispAviso = estrictoMov ? null : chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
+      if (estrictoMov && origenItem.turno !== destino.turno) {
+        const bM = await disponibilidadObligatoria(origenItem.legajo, filtroDia, destino.turno, MES, ANIO)
+        if (bM) { alert(textoBloqueoDisponibilidad(nombreCompleto(origenItem.legajo), bM, 'movió')); return }
+      }
       if (cruce) {
-        alert(`⛔ CRUCE DE HORARIO — no se movió\n\n${nombreCompleto(origenItem.legajo)} ya tiene un turno "${cruce.turno}" en ${cruce.lugar} el día ${cruce.dia} (${cruce.sector}), que se superpone en horario real con este turno.`)
+        alert(`⛔ CRUCE DE HORARIO — no se movió\n\n${nombreCompleto(origenItem.legajo)} ${textoCruce(cruce)}.`)
         return
       }
       if (dispAviso) {
         const nombre = nombreCompleto(origenItem.legajo)
         const partes = []
-        if (cruce) partes.push(`ya tiene un turno "${cruce.turno}" en ${cruce.lugar} el día ${cruce.dia} (${cruce.sector}), que se superpone en horario real con este turno.`)
+        if (cruce) partes.push(`${textoCruce(cruce)}.`)
         if (dispAviso) partes.push(dispAviso + '.')
         const ok = confirm(`⚠ ATENCIÓN\n\n${nombre}: ${partes.join(' ')}\n\n¿Mover igual?`)
         if (!ok) return
       }
       const { error } = await supabase.from('turnos').update({ sector: destino.sector, turno: destino.turno }).eq('id', origenItem.id)
-      if (error) { alert('❌ Error al mover: ' + error.message); return }
+      if (error) { alert('❌ Error al mover: ' + describirErrorTurnos(error)); return }
+      if (avsMov.length) { await cargarTodo(); alert(avsMov.map(a => a.texto).join('\n\n')); return }
     }
     await cargarTodo()
   }
@@ -3135,16 +4033,22 @@ export default function AdminApp() {
     setGuardandoPersonal(true)
     if (datos.id) {
       const efOriginal = efectivos.find(e => e.id === datos.id); const legajoViejo = efOriginal?.legajo
-      if (legajoViejo && legajoViejo !== datos.legajo) {
-        await Promise.all([
-          supabase.from('disponibilidad').update({ legajo: datos.legajo }).eq('legajo', legajoViejo),
-          supabase.from('turnos').update({ legajo: datos.legajo }).eq('legajo', legajoViejo),
-          supabase.from('asistencia').update({ legajo: datos.legajo }).eq('legajo', legajoViejo),
-          supabase.from('planilla_manual').update({ legajo: datos.legajo }).eq('legajo', legajoViejo),
-          supabase.from('firmas').update({ legajo: datos.legajo }).eq('legajo', legajoViejo),
-        ])
+      // Cambiar el legajo de un efectivo YA NO reescribe guardias, disponibilidades ni registros históricos (de ningún destino ni mes).
+      // Si el legajo realmente cambia (más allá de espacios o mayúsculas) y la persona ya tiene registros, no se cambia nada:
+      // un cambio masivo en el historial podría alterar designaciones anteriores y las de otros destinos.
+      if (legajoViejo && normLegajo(legajoViejo) !== normLegajo(datos.legajo)) {
+        const tablasHist = ['turnos', 'disponibilidad', 'asistencia', 'planilla_manual', 'firmas']
+        const lecturas = await Promise.all(tablasHist.map(tb => supabase.from(tb).select('*').eq('legajo', legajoViejo).limit(1)))
+        const errLeg = lecturas.find(r => r.error)
+        if (errLeg) { setMsgPersonal('Error: no se pudo verificar si el efectivo tiene registros (' + errLeg.error.message + '). No se cambió nada.'); setGuardandoPersonal(false); return }
+        const conRegistros = tablasHist.filter((tb, i) => (lecturas[i].data || []).length > 0)
+        if (conRegistros.length) {
+          setMsgPersonal(`No se cambió el legajo: ${efOriginal?.nombre || legajoViejo} ya tiene registros (${conRegistros.join(', ')}) y cambiarlo modificaría guardias, disponibilidades y registros históricos. No se modificó nada.`)
+          setGuardandoPersonal(false); return
+        }
       }
-      await supabase.from('efectivos').update({ legajo: datos.legajo, nombre: datos.nombre, tipo: datos.tipo, sexo: datos.sexo || null, email: datos.email || '', sector: datos.sector || 'Sin asignar', telefono: datos.telefono || '', notas: datos.notas || null, dni: datos.dni || null, jerarquia: datos.jerarquia || null, lugar: APP_LUGAR, password: datos.password || null }).eq('id', datos.id)
+      const { error: errUpEf } = await supabase.from('efectivos').update({ legajo: datos.legajo, nombre: datos.nombre, tipo: datos.tipo, sexo: datos.sexo || null, email: datos.email || '', sector: datos.sector || 'Sin asignar', telefono: datos.telefono || '', notas: datos.notas || null, dni: datos.dni || null, jerarquia: datos.jerarquia || null, lugar: APP_LUGAR, password: datos.password || null }).eq('id', datos.id)
+      if (errUpEf) { setMsgPersonal('Error: ' + errUpEf.message + '. No se guardó.'); setGuardandoPersonal(false); return }
       setMsgPersonal('Efectivo actualizado.')
     } else {
       const { error } = await supabase.from('efectivos').insert([{ legajo: datos.legajo, nombre: datos.nombre, tipo: datos.tipo, sexo: datos.sexo || null, email: datos.email || '', sector: 'Sin asignar', es_admin: false, telefono: datos.telefono || '', lugar: APP_LUGAR }])
@@ -3597,7 +4501,7 @@ export default function AdminApp() {
   const guardiasSinCubrir = Math.max(0, guardiasNecesarias - todosLosTurnos.length)
   const horasNecesarias = guardiasNecesarias * HORAS_TURNO
   const horasSinCubrir = Math.max(0, horasNecesarias - horasAsignadas)
-  const nombreCompleto = leg => { const e = efectivos.find(x => x.legajo === leg); return e ? e.nombre : leg }
+  const nombreCompleto = leg => { const e = efectivos.find(x => normLegajo(x.legajo) === normLegajo(leg)); return e ? e.nombre : leg }
   const nombreCorto = leg => nombreCompleto(leg).split(',')[0]
   // Marcas en cada nombre de las tarjetas: círculo rosa ♀ / azul ♂ y etiqueta UNIF / S/U (no uniformado)
   const marcaSexo = leg => {
@@ -4767,6 +5671,14 @@ export default function AdminApp() {
           const prev = mesAnteriorDe(MES, ANIO)
           const nombrePrev = MESES_NOMBRES[prev.mes - 1] + ' ' + prev.anio
           const totalObjetivo = rapidaLista.reduce((s, i) => s + i.objetivo, 0)
+          // Botones [−] [+] y resumen de ajustes: solo HIGA y desde enero 2027 (en el resto, la pantalla es la de siempre).
+          const ajustable = fijaOrdinariaVigente(MES, ANIO)
+          const resA = ajustable ? calcularResumenAjustes() : null
+          const hayAjustes = !!resA && resA.modificados > 0
+          const objDe = i => (ajustable && ajustesObj[i.legajo] != null) ? ajustesObj[i.legajo] : i.objetivo
+          const COLOR_OBJ_ORIGINAL = '#EF9F27', COLOR_OBJ_MAS = '#1D9E75', COLOR_OBJ_MENOS = '#E24B4A'
+          const mesPrevCorto = MESES_NOMBRES[prev.mes - 1].slice(0, 3).toLowerCase()
+          const btnAjuste = { width:18, height:18, lineHeight:'16px', padding:0, borderRadius:4, border:'0.5px solid var(--border2)', background:'var(--surface2)', color:'var(--text)', fontSize:13, cursor:'pointer' }
           return (
             <div>
               <div className="panel" style={{ marginBottom:14 }}>
@@ -4942,16 +5854,31 @@ export default function AdminApp() {
 
                           {reglasTab === 'cantidadFija' && (
                             <div>
-                              <p style={{ fontSize:11, color:'var(--text-muted)', marginBottom:10, lineHeight:1.5 }}>
-                                Para un efectivo con cantidad fija configurada, Asignación rápida usa ESE número como objetivo en vez de la cantidad de {nombrePrev} — lo reemplaza directamente, nunca se suma ni se resta. Si cargó disponibilidad pero no tenía guardias el mes pasado, con esto pasa a la lista de abajo con su cantidad.
-                              </p>
+                              {(
+                                <div style={{ marginBottom:10 }}>
+<p style={{ fontSize:11, color:'var(--text-muted)', marginBottom:8, lineHeight:1.5 }}>
+                                    Fija el total de guardias del mes para un efectivo. Reemplaza la cantidad de {nombrePrev}: nunca se suma ni se resta, y queda guardada para todos los meses siguientes hasta que la quites.
+                                  </p>
+                                  <div style={{ display:'flex', flexDirection:'column', gap:6, marginBottom:4 }}>
+                                    {[
+                                      { key:'ordinaria', titulo:'Cantidad fija ordinaria', txt:'Desde enero 2027. Solo cambia el número objetivo de este destino. No tiene prioridad, no habilita excepciones de descanso y no obliga a completar: si un mes no alcanza, quedan pendientes y el mes siguiente conserva el mismo objetivo.' },
+                                      { key:'especial', titulo:'Cantidad fija especial', txt:'La de siempre: va primero en el reparto y, si no llega al número, puede recibir guardias sin el descanso de 12 hs (queda avisado al final).' },
+                                    ].map(o => (
+                                      <label key={o.key} style={{ display:'flex', gap:8, alignItems:'flex-start', padding:'6px 8px', borderRadius:6, cursor:'pointer', border: nuevoObjetivoModalidad === o.key ? '0.5px solid #AFA9EC' : '0.5px solid var(--border)', background: nuevoObjetivoModalidad === o.key ? 'rgba(123,111,216,0.10)' : 'transparent' }}>
+                                        <input type="radio" name="modalidadFija" checked={nuevoObjetivoModalidad === o.key} onChange={() => setNuevoObjetivoModalidad(o.key)} style={{ marginTop:2 }} />
+                                        <span style={{ fontSize:11, lineHeight:1.45 }}><b>{o.titulo}</b>{o.key === 'ordinaria' ? ' (predeterminada)' : ''}<br /><span style={{ color:'var(--text-muted)' }}>{o.txt}</span></span>
+                                      </label>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                               <div style={{ display:'flex', flexWrap:'wrap', gap:6, marginBottom:10 }}>
                                 {objetivoReglas.length === 0 && <span style={{ fontSize:11, color:'var(--text-hint)' }}>Ningún efectivo tiene cantidad fija configurada en {APP_LUGAR}.</span>}
                                 {objetivoReglas.map(r => {
                                   const ef = efectivos.find(x => String(x.legajo) === String(r.legajo))
                                   return (
                                     <div key={r.id} style={{ display:'inline-flex', alignItems:'center', gap:6, padding:'4px 8px', background:'rgba(123,111,216,0.1)', border:'0.5px solid rgba(123,111,216,0.3)', borderRadius:14 }}>
-                                      <span style={{ fontSize:11 }}>{(ef?.nombre || r.legajo).split(',')[0]} — {r.cantidad} guardias</span>
+                                      <span style={{ fontSize:11 }}>{(ef?.nombre || r.legajo).split(',')[0]} — {r.cantidad} guardias{esFijaOrdinaria(r) ? ' · ordinaria' : ' · especial'}</span>
                                       <button style={{ fontSize:10, color:'#F09595', background:'none', border:'none', cursor:'pointer', padding:0 }} onClick={() => quitarObjetivoFijo(r.id)}>✕</button>
                                     </div>
                                   )
@@ -4965,21 +5892,56 @@ export default function AdminApp() {
                                     <option key={e.legajo} value={e.legajo} style={{ color:'#111', background:'#fff' }}>{e.nombre} · Leg. {e.legajo}</option>
                                   ))}
                                 </select>
-                                <input type="number" min="1" placeholder="Cantidad" value={nuevoObjetivoCantidad} onChange={e => setNuevoObjetivoCantidad(e.target.value)}
+                                <input type="number" min={nuevoObjetivoModalidad === 'ordinaria' ? 0 : 1} max={nuevoObjetivoModalidad === 'ordinaria' ? MAX_OBJETIVO : undefined} placeholder="Cantidad" value={nuevoObjetivoCantidad} onChange={e => setNuevoObjetivoCantidad(e.target.value)}
                                   style={{ fontSize:11, padding:'4px 6px', borderRadius:6, background:'#ffffff', color:'#111111', border:'1px solid #aaa', flex:'0 0 90px' }} />
                                 <button className="btn btn-sm" style={{ fontSize:11, background:'rgba(123,111,216,0.15)', color:'#AFA9EC', flex:'0 0 auto' }} onClick={agregarObjetivoFijo}>+ Configurar</button>
                               </div>
+                              {objetivoConfirm && (
+                                <div style={{ position:'fixed',inset:0,background:'rgba(0,0,0,0.6)',zIndex:60,display:'flex',alignItems:'center',justifyContent:'center',padding:20 }}>
+                                  <div style={{ background:'#1a1f2e', border:'1px solid var(--border)', borderRadius:10, padding:18, width:'100%', maxWidth:440, maxHeight:'90vh', overflowY:'auto' }}>
+                                    <div style={{ fontSize:14, fontWeight:600, marginBottom:4 }}>Confirmar cantidad fija — {APP_LUGAR}</div>
+                                    <div style={{ fontSize:11, color:'var(--text-muted)', marginBottom:12 }}>Todavía no se guardó nada.</div>
+                                    <table style={{ width:'100%', fontSize:12 }}>
+                                      <tbody>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Efectivo</td><td style={{ fontWeight:500 }}>{objetivoConfirm.nombre}</td></tr>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Legajo</td><td>{objetivoConfirm.leg}</td></tr>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Destino</td><td style={{ fontWeight:500 }}>{APP_LUGAR}</td></tr>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Modalidad</td><td style={{ fontWeight:500, color:'#AFA9EC' }}>{objetivoConfirm.modalidad === 'ordinaria' ? 'Cantidad fija ordinaria' : 'Cantidad fija especial'}</td></tr>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Cantidad anterior</td><td>{objetivoConfirm.anterior} guardias <span style={{ fontSize:10, color:'var(--text-hint)' }}>({objetivoConfirm.origen})</span></td></tr>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Nueva cantidad</td><td style={{ fontWeight:600 }}>{objetivoConfirm.cant} guardias</td></tr>
+                                        <tr><td style={{ color:'var(--text-muted)', padding:'3px 0' }}>Diferencia</td><td style={{ fontWeight:600, color: objetivoConfirm.dif > 0 ? '#1D9E75' : objetivoConfirm.dif < 0 ? '#EF9F27' : 'var(--text)' }}>{objetivoConfirm.dif > 0 ? '+' : ''}{objetivoConfirm.dif} guardia{Math.abs(objetivoConfirm.dif) === 1 ? '' : 's'} · {objetivoConfirm.difHoras > 0 ? '+' : ''}{objetivoConfirm.difHoras} hs</td></tr>
+                                      </tbody>
+                                    </table>
+                                    {objetivoConfirm.avisos.length > 0 && (
+                                      <div style={{ marginTop:10, padding:'8px 10px', borderRadius:6, background:'rgba(239,159,39,0.12)', border:'0.5px solid rgba(239,159,39,0.4)', fontSize:11, lineHeight:1.5 }}>
+                                        <b style={{ color:'#EF9F27' }}>Para tener en cuenta antes de guardar:</b>
+                                        {objetivoConfirm.avisos.map((a, i) => <div key={i} style={{ marginTop:4 }}>• {a}</div>)}
+                                      </div>
+                                    )}
+                                    <div style={{ display:'flex', gap:8, justifyContent:'flex-end', marginTop:14 }}>
+                                      <button className="btn btn-sm" onClick={() => setObjetivoConfirm(null)}>Cancelar</button>
+                                      <button className="btn btn-sm btn-primary" onClick={confirmarObjetivoFijo}>Confirmar</button>
+                                    </div>
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
                       )}
                     </div>
                   )}
+                  {objetivoDuplicados.length > 0 && (
+                    <div className="alert alert-warn" style={{ marginBottom:10, fontSize:12 }}>
+                      ⚠ Hay {objetivoDuplicados.length} efectivo(s) con MÁS DE UNA cantidad fija activa en {APP_LUGAR} (duplicado anterior): {objetivoDuplicados.map(d => nombreCortoDe(d.legajo) + ' (' + d.legajo + ')').join(', ')}. No se corrigió ni se borró nada; el guardado de ajustes para ellos queda bloqueado hasta que se revise.
+                    </div>
+                  )}
                   <p style={{ fontSize:12, color:'var(--text-muted)', marginBottom:12, lineHeight:1.5 }}>
                     Toma a cada efectivo que <b>cargó disponibilidad este mes</b> y que <b>tuvo guardias en {nombrePrev}</b> (o tiene una <b>cantidad fija</b> configurada), y le asigna esa cantidad usando su disponibilidad actual. Respeta descanso 12hs, reparto espaciado y tope 180hs. Nunca asigna fuera de la disponibilidad cargada.
                   </p>
                   <div style={{ display:'flex', gap:8, flexWrap:'wrap', marginBottom:12 }}>
-                    <button className="btn btn-sm" disabled={rapidaProcesando || rapidaLista.length === 0}
+                    <button className="btn btn-sm" disabled={rapidaProcesando || rapidaLista.length === 0 || hayAjustes}
+                      title={hayAjustes ? 'Confirmá o cancelá los ajustes pendientes antes de asignar' : undefined}
                       style={{ background:'rgba(29,158,117,0.15)', color:'#1D9E75', border:'0.5px solid rgba(29,158,117,0.4)' }}
                       onClick={asignarTodosRapida}>
                       {rapidaProcesando ? 'Procesando…' : `⚡ Asignar todos (${rapidaLista.length})`}
@@ -4991,6 +5953,42 @@ export default function AdminApp() {
                     </button>
                     <button className="btn btn-sm" disabled={rapidaProcesando} onClick={cargarRapida}>↻ Actualizar</button>
                     <button className="btn btn-sm" disabled={rapidaProcesando || revisandoCruces} onClick={revisarCruces}>{revisandoCruces ? 'Revisando…' : '⚠ Revisar cruces'}</button>
+                    {informeVigia && (() => {
+                      const q = String(informeVigia.filtro || '').trim().toLowerCase()
+                      const filas = informeVigia.filas.filter(f => !q || f.nombre.toLowerCase().includes(q) || f.legajo.toLowerCase().includes(q))
+                      const nInc = informeVigia.filas.filter(f => f.estado === 'INCOMPATIBLE').length
+                      return (
+                        <div style={{ position:'fixed', inset:0, zIndex:70, background:'rgba(0,0,0,0.65)', display:'flex', alignItems:'center', justifyContent:'center', padding:16 }}>
+                          <div data-testid="informe-vigia" style={{ background:'var(--surface)', border:'0.5px solid var(--border2)', borderRadius:10, padding:18, width:'min(1100px,100%)', maxHeight:'90vh', overflowY:'auto' }}>
+                            <h3 style={{ fontSize:15, marginBottom:4 }}>👁 Informe del vigía entre destinos — {informeVigia.mes}</h3>
+                            <p style={{ fontSize:11, color:'var(--text-muted)', marginBottom:8 }}>Muestra, por efectivo y fecha, las guardias que coinciden en distintos destinos (HIGA, UPA, MODULAR), incluidas las noches que empiezan el día anterior. Una coincidencia COMPATIBLE es solo informativa; INCOMPATIBLE indica superposición, más de 24 hs seguidas, falta de descanso o más de 180 hs en el mes. No modifica ninguna guardia.</p>
+                            <div style={{ display:'flex', gap:12, alignItems:'center', marginBottom:8, flexWrap:'wrap' }}>
+                              <span style={{ fontSize:12 }}><b>{informeVigia.filas.length}</b> coincidencia(s) · <b style={{ color:'#1D9E75' }}>{informeVigia.filas.length - nInc} compatibles</b> · <b style={{ color: nInc ? '#E24B4A' : 'var(--text-muted)' }}>{nInc} incompatibles</b></span>
+                              <input type="text" placeholder="Buscar por nombre o legajo" value={informeVigia.filtro} onChange={e => setInformeVigia({ ...informeVigia, filtro: e.target.value })} style={{ fontSize:12, padding:'4px 8px', minWidth:220 }} />
+                              <button className="btn btn-sm" style={{ marginLeft:'auto' }} onClick={() => setInformeVigia(null)}>Cerrar</button>
+                            </div>
+                            {filas.length === 0
+                              ? <p style={{ fontSize:12, color:'var(--text-muted)' }}>{informeVigia.filas.length === 0 ? `✓ Sin coincidencias entre destinos en ${informeVigia.mes}.` : 'Ninguna coincidencia con esa búsqueda.'}</p>
+                              : (
+                                <table style={{ width:'100%', fontSize:11 }}>
+                                  <thead><tr><th style={{ textAlign:'left' }}>Efectivo</th><th>Legajo</th><th>Fecha</th><th>Destinos</th><th style={{ textAlign:'left' }}>Horarios</th><th>Hs seguidas</th><th>Hs del mes</th><th>Estado</th><th style={{ textAlign:'left' }}>Motivo</th></tr></thead>
+                                  <tbody>
+                                    {filas.map((f, ix) => (
+                                      <tr key={f.legajo + '-' + f.dia + '-' + ix}>
+                                        <td>{f.nombre || '—'}</td><td style={{ textAlign:'center' }}>{f.legajo}</td><td style={{ textAlign:'center' }}>{f.fecha}</td>
+                                        <td style={{ textAlign:'center' }}>{f.destinos}</td><td>{f.horarios}</td>
+                                        <td style={{ textAlign:'center' }}>{f.horasSeguidas}</td><td style={{ textAlign:'center' }}>{f.horasMes}</td>
+                                        <td style={{ textAlign:'center', fontWeight:600, color: f.estado === 'COMPATIBLE' ? '#1D9E75' : '#E24B4A' }}>{f.estado}</td>
+                                        <td style={{ color:'#F09595' }}>{f.motivo}</td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              )}
+                          </div>
+                        </div>
+                      )
+                    })()}
                   </div>
                   {rapidaMsg && <div className="alert alert-ok" style={{ marginBottom:10 }}>{rapidaMsg}</div>}
                   {rapidaCargando ? (
@@ -5006,7 +6004,7 @@ export default function AdminApp() {
                             <th style={{ width:50, textAlign:'center' }}>24hs</th>
                             {APP_LUGAR === 'MODULAR' && <th style={{ width:60, textAlign:'center' }}>Doble</th>}
                             <th>Efectivo</th>
-                            <th style={{ width:110, textAlign:'center' }}>{nombrePrev}</th>
+                            <th style={{ width:ajustable ? 150 : 110, textAlign:'center' }}>{ajustable ? `Objetivo ${NOMBRE_MES_SOLO}` : nombrePrev}</th>
                             <th style={{ width:110, textAlign:'center' }}>Este mes</th>
                             <th style={{ width:90, textAlign:'center' }}>Estado</th>
                             <th style={{ width:90 }}></th>
@@ -5014,8 +6012,12 @@ export default function AdminApp() {
                         </thead>
                         <tbody>
                           {rapidaLista.map((i, idx) => {
-                            const completo = i.yaAsignadas >= i.objetivo
-                            const deMasN = i.yaAsignadas - i.objetivo
+                            const obj = objDe(i)
+                            const completo = i.yaAsignadas >= obj
+                            const deMasN = i.yaAsignadas - obj
+                            const difObj = obj - i.objetivo
+                            const colorObj = difObj > 0 ? COLOR_OBJ_MAS : difObj < 0 ? COLOR_OBJ_MENOS : COLOR_OBJ_ORIGINAL
+                            const bloqueado = i.objetivoFijo || i.referenciaTemporal
                             return (
                               <tr key={i.legajo}>
                                 <td style={{ textAlign:'center', fontSize:11, color:'var(--text-muted)' }}>{idx + 1}</td>
@@ -5043,9 +6045,27 @@ export default function AdminApp() {
                                   <div style={{ fontSize:12, fontWeight:500 }}>{i.nombre}</div>
                                   <div style={{ fontSize:10, color:'var(--text-muted)' }}>Leg. {i.legajo}</div>
                                 </td>
-                                <td style={{ textAlign:'center', fontWeight:500, color:COLOR_APP }}>
-                                  {i.objetivo}
+                                <td style={{ textAlign:'center', fontWeight:500, color: ajustable ? colorObj : COLOR_APP }}>
+                                  {ajustable ? (
+                                    <div style={{ display:'inline-flex', alignItems:'center', gap:5 }}>
+                                      <button type="button" style={{ ...btnAjuste, opacity: (bloqueado || obj <= 0) ? 0.35 : 1 }} disabled={!bloqueado && (obj <= 0 || ajustesGuardando)}
+                                        title={i.objetivoFijo ? 'Tiene cantidad fija ESPECIAL: no se modifica con estos botones' : 'Descontar una guardia del objetivo'}
+                                        onClick={() => ajustarObjetivo(i, -1)}>−</button>
+                                      <span style={{ minWidth:20, display:'inline-block' }}>{obj}</span>
+                                      <button type="button" style={{ ...btnAjuste, opacity: (bloqueado || obj >= MAX_OBJETIVO) ? 0.35 : 1 }} disabled={!bloqueado && (obj >= MAX_OBJETIVO || ajustesGuardando)}
+                                        title={i.objetivoFijo ? 'Tiene cantidad fija ESPECIAL: no se modifica con estos botones' : obj >= MAX_OBJETIVO ? `Máximo ${MAX_OBJETIVO} guardias (180 hs)` : 'Agregar una guardia al objetivo'}
+                                        onClick={() => ajustarObjetivo(i, 1)}>+</button>
+                                    </div>
+                                  ) : i.objetivo}
+                                  {ajustable && difObj !== 0 && (
+                                    <div style={{ fontSize:10, fontWeight:600, color:colorObj }}>
+                                      {i.objetivo} → {obj} ({difObj > 0 ? '+' : '−'}{Math.abs(difObj)})
+                                      <button type="button" onClick={() => deshacerAjuste(i.legajo)} title="Deshacer este cambio pendiente" style={{ marginLeft:4, background:'none', border:'none', color:'var(--text-muted)', cursor:'pointer', fontSize:11, padding:0 }}>↺</button>
+                                    </div>
+                                  )}
+                                  {ajustable && <div style={{ fontSize:9, color:'var(--text-hint)', fontWeight:400 }} title={`Guardias que realizó en ${nombrePrev} (dato histórico, no se modifica)`}>hizo {i.hechasPrev} en {mesPrevCorto}</div>}
                                   {i.objetivoFijo && <div style={{ fontSize:9, color:'#AFA9EC', fontWeight:400 }}>🎯 fijo</div>}
+                                  {i.objetivoOrdinario && <div style={{ fontSize:9, color:'#7fd1c1', fontWeight:400 }}>📌 fija ordinaria</div>}
                                   {i.referenciaTemporal && <div style={{ fontSize:9, color:'#ffd77a', fontWeight:400 }}>⭐ referencia {i.objetivo}</div>}
                                 </td>
                                 <td style={{ textAlign:'center', fontWeight:500, color: deMasN > 0 ? '#5B9BF0' : completo ? '#1D9E75' : i.yaAsignadas > 0 ? '#EF9F27' : 'var(--text-muted)' }}>{i.yaAsignadas}</td>
@@ -5054,10 +6074,11 @@ export default function AdminApp() {
                                     ? <span style={{ fontSize:10, color:'#5B9BF0', fontWeight:600 }}>➕ {deMasN} de más</span>
                                     : completo
                                     ? <span style={{ fontSize:10, color:'#1D9E75', fontWeight:500 }}>✓ Completo</span>
-                                    : <span style={{ fontSize:10, color:'#EF9F27' }}>Faltan {i.objetivo - i.yaAsignadas}</span>}
+                                    : <span style={{ fontSize:10, color:'#EF9F27' }}>Faltan {obj - i.yaAsignadas}</span>}
                                 </td>
                                 <td>
-                                  <button className="btn btn-sm" disabled={rapidaProcesando}
+                                  <button className="btn btn-sm" disabled={rapidaProcesando || hayAjustes}
+                                    title={hayAjustes ? 'Confirmá o cancelá los ajustes pendientes antes de asignar' : undefined}
                                     style={{ fontSize:10, padding:'2px 8px', background:'rgba(200,168,75,0.12)', color:'#c8a84b', border:'0.5px solid rgba(200,168,75,0.4)' }}
                                     onClick={() => asignarUnoRapida(i)}>Asignar</button>
                                 </td>
@@ -5069,12 +6090,64 @@ export default function AdminApp() {
                             <td></td>
                             {APP_LUGAR === 'MODULAR' && <td></td>}
                             <td style={{ fontWeight:500 }}>Total ({rapidaLista.length})</td>
-                            <td style={{ textAlign:'center', fontWeight:600, color:COLOR_APP }}>{totalObjetivo}</td>
+                            <td style={{ textAlign:'center', fontWeight:600, color: hayAjustes ? (resA.balance > 0 ? COLOR_OBJ_MAS : resA.balance < 0 ? COLOR_OBJ_MENOS : COLOR_OBJ_ORIGINAL) : COLOR_APP }}>{hayAjustes ? resA.nuevo : totalObjetivo}</td>
                             <td style={{ textAlign:'center', fontWeight:600 }}>{rapidaLista.reduce((u, x) => u + x.yaAsignadas, 0)}</td>
-                            <td colSpan={2} style={{ fontSize:10, color:'#5B9BF0' }}>{(() => { const n = rapidaLista.filter(x => x.yaAsignadas > x.objetivo); return n.length ? `➕ ${n.length} con guardias de más (${n.reduce((u, x) => u + x.yaAsignadas - x.objetivo, 0)})` : '' })()}</td>
+                            <td colSpan={2} style={{ fontSize:10, color:'#5B9BF0' }}>{(() => { const n = rapidaLista.filter(x => x.yaAsignadas > objDe(x)); return n.length ? `➕ ${n.length} con guardias de más (${n.reduce((u, x) => u + x.yaAsignadas - objDe(x), 0)})` : '' })()}</td>
                           </tr>
                         </tbody>
                       </table>
+                      {ajustable && (
+                        <div data-testid="resumen-ajustes" style={{ margin:'10px 12px 4px', padding:'10px 12px', borderRadius:8, background:'var(--surface2)', border:'0.5px solid var(--border2)' }}>
+                          <div style={{ display:'flex', flexWrap:'wrap', gap:'6px 22px', fontSize:12 }}>
+                            <span>Objetivo original: <b style={{ color:COLOR_OBJ_ORIGINAL }}>{resA.orig}</b></span>
+                            <span>Objetivo nuevo: <b style={{ color: resA.balance > 0 ? COLOR_OBJ_MAS : resA.balance < 0 ? COLOR_OBJ_MENOS : COLOR_OBJ_ORIGINAL }}>{resA.nuevo}</b></span>
+                            <span>Efectivos modificados: <b>{resA.modificados}</b></span>
+                            <span>Guardias agregadas: <b style={{ color:COLOR_OBJ_MAS }}>+{resA.agregadas}</b></span>
+                            <span>Guardias descontadas: <b style={{ color:COLOR_OBJ_MENOS }}>−{resA.descontadas}</b></span>
+                            <span>Balance final: <b>{resA.balance > 0 ? '+' : resA.balance < 0 ? '−' : ''}{Math.abs(resA.balance)} guardias · {resA.balanceHoras > 0 ? '+' : resA.balanceHoras < 0 ? '−' : ''}{Math.abs(resA.balanceHoras)} hs</b></span>
+                            <span>Capacidad teórica del mes: <b>{resA.capacidad}</b> guardias <span style={{ color:'var(--text-muted)' }}>({resA.lugaresPorDia} puestos por día × {resA.diasMes} días)</span></span>
+                            <span>Diferencia capacidad − objetivos: <b style={{ color: resA.margen >= 0 ? 'inherit' : COLOR_OBJ_MENOS }}>{resA.margen >= 0 ? '+' : '−'}{Math.abs(resA.margen)}</b> <span style={{ color:'var(--text-muted)' }}>({resA.margen >= 0 ? 'lugares teóricos sin objetivo' : 'el objetivo supera la capacidad'}; no es la disponibilidad real del personal)</span></span>
+                          </div>
+                          {resA.margen < 0 && <div style={{ marginTop:6, fontSize:11, color:'#EF9F27' }}>⚠ La suma de objetivos supera los lugares disponibles: aunque todos tuvieran disponibilidad, no podrían completarse todas las guardias.</div>}
+                          <div style={{ display:'flex', gap:8, marginTop:10, alignItems:'center', flexWrap:'wrap' }}>
+                            <button className="btn btn-sm btn-primary" disabled={!hayAjustes || ajustesGuardando || rapidaProcesando || objetivoDuplicados.length > 0} onClick={abrirConfirmarAjustes}>Confirmar ajustes</button>
+                            <button className="btn btn-sm" disabled={!hayAjustes || ajustesGuardando} onClick={cancelarAjustes}>Cancelar ajustes</button>
+                            <span style={{ fontSize:10, color:'var(--text-muted)' }}>{hayAjustes ? 'Cambios pendientes: todavía no se guardó nada. Estos botones solo cambian el objetivo del mes: no asignan ni quitan guardias.' : 'Usá [−] [+] para ajustar el objetivo de cada efectivo. Máximo ' + MAX_OBJETIVO + ' guardias (180 hs).'}</span>
+                          </div>
+                        </div>
+                      )}
+                      {ajustable && ajustesConfirm && (
+                        <div style={{ position:'fixed', inset:0, zIndex:60, background:'rgba(0,0,0,0.6)', display:'flex', alignItems:'center', justifyContent:'center', padding:16 }}>
+                          <div data-testid="modal-ajustes" style={{ background:'var(--surface)', border:'0.5px solid var(--border2)', borderRadius:10, padding:18, width:'min(720px,100%)', maxHeight:'88vh', overflowY:'auto' }}>
+                            <h3 style={{ fontSize:15, marginBottom:6 }}>Confirmar ajustes de objetivo — {NOMBRE_MES_SOLO} {ANIO}</h3>
+                            <p style={{ fontSize:11, color:'var(--text-muted)', marginBottom:10 }}>Destino: <b>{APP_LUGAR}</b>. Se guardan como cantidad fija <b>ordinaria</b> permanente de este destino (los otros destinos no cambian). Se guardan todos juntos o ninguno. No se asigna ni se quita ninguna guardia.</p>
+                            <table style={{ width:'100%', fontSize:12 }}>
+                              <thead><tr><th style={{ textAlign:'left' }}>Efectivo</th><th>Legajo</th><th>Destino</th><th>Antes</th><th>Nueva</th><th>Diferencia</th><th>Horas</th></tr></thead>
+                              <tbody>
+                                {ajustesConfirm.filas.map(f => (
+                                  <React.Fragment key={f.legajo}>
+                                    <tr>
+                                      <td>{f.nombre}</td><td style={{ textAlign:'center' }}>{f.legajo}</td><td style={{ textAlign:'center' }}>{APP_LUGAR}</td>
+                                      <td style={{ textAlign:'center' }}>{f.objetivo}</td>
+                                      <td style={{ textAlign:'center', fontWeight:600 }}>{f.nuevo}</td>
+                                      <td style={{ textAlign:'center', fontWeight:600, color: f.dif > 0 ? COLOR_OBJ_MAS : COLOR_OBJ_MENOS }}>{f.dif > 0 ? '+' : '−'}{Math.abs(f.dif)}</td>
+                                      <td style={{ textAlign:'center', color: f.dif > 0 ? COLOR_OBJ_MAS : COLOR_OBJ_MENOS }}>{f.dif > 0 ? '+' : '−'}{Math.abs(f.difHoras)} hs</td>
+                                    </tr>
+                                    {f.obs.length > 0 && <tr><td colSpan={7} style={{ fontSize:10, color:'#EF9F27', paddingBottom:4 }}>{f.obs.map((o, k) => <div key={k}>⚠ {o}</div>)}</td></tr>}
+                                  </React.Fragment>
+                                ))}
+                              </tbody>
+                            </table>
+                            <div style={{ marginTop:10, fontSize:12 }}>
+                              Total: {ajustesConfirm.orig} → <b>{ajustesConfirm.nuevo}</b> · {ajustesConfirm.modificados} modificado{ajustesConfirm.modificados === 1 ? '' : 's'} · +{ajustesConfirm.agregadas} / −{ajustesConfirm.descontadas} · balance <b>{ajustesConfirm.balance > 0 ? '+' : ajustesConfirm.balance < 0 ? '−' : ''}{Math.abs(ajustesConfirm.balance)} guardias ({ajustesConfirm.balanceHoras > 0 ? '+' : ajustesConfirm.balanceHoras < 0 ? '−' : ''}{Math.abs(ajustesConfirm.balanceHoras)} hs)</b>
+                            </div>
+                            <div style={{ display:'flex', gap:8, justifyContent:'flex-end', marginTop:14 }}>
+                              <button className="btn btn-sm" disabled={ajustesGuardando} onClick={() => setAjustesConfirm(null)}>Volver</button>
+                              <button className="btn btn-sm btn-primary" disabled={ajustesGuardando} onClick={guardarAjustes}>{ajustesGuardando ? 'Guardando…' : 'Guardar definitivamente'}</button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
