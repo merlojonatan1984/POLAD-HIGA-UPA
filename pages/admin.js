@@ -180,6 +180,16 @@ function textoCruce(c) {
   if (c.motivo) return `esta guardia ${c.motivo}`
   return `ya tiene un turno "${c.turno}" en ${c.lugar} el día ${c.dia} (${c.sector}), que se superpone en horario real con este turno`
 }
+// FORZADO MANUAL del descanso de 12 hs del MISMO destino (HIGA / UPA): solo cuando el ÚNICO bloqueo es esa regla y solo en operaciones MANUALES
+// que el administrador confirma una por una. Nunca se saltean la superposición, las 24 hs seguidas máximas, las 12 hs posteriores a 24 hs,
+// el tope de 180 hs ni la disponibilidad. Las herramientas automáticas (Asignar todos, Completar día, asignación rápida) NO lo usan nunca.
+// `rehacer()` vuelve a evaluar TODAS las demás reglas (con la excepción solo del descanso del mismo destino) y devuelve otro bloqueo o null.
+async function resolverForzadoDescanso(cruce, nombre, accion, rehacer) {
+  if (!cruce || cruce.errorLectura || cruce.tipo !== 'descanso_mismo') return cruce
+  const ok = confirm(`⚠ DESCANSO DE 12 HS — ${nombre} ${textoCruce(cruce)}.\n\nEs la regla de 12 hs entre guardias del mismo destino.\n\n¿${accion} IGUAL?\n\nSolo se saltea esa regla para ESTA guardia. Siguen bloqueadas las superposiciones, más de 24 hs seguidas, el descanso de 12 hs tras 24 hs y el tope de 180 hs.\n\nAceptar = ${accion} igual · Cancelar = no se guarda nada.`)
+  if (!ok) return cruce
+  return await rehacer()
+}
 // ═════ VIGÍA ENTRE DESTINOS ═════
 // Mira SIEMPRE los tres destinos (por legajo normalizado, mes anterior / actual / siguiente) y distingue:
 //  · coincidencias COMPATIBLES (mismo día en otro destino, sin superposición ni exceso): solo se AVISA, nunca bloquea;
@@ -3810,7 +3820,8 @@ export default function AdminApp() {
         if (b) { alert(textoBloqueoDisponibilidad(efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo, b, 'guardó')); return }
       }
     }
-    const cruce = await buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: excepcionDescansoDe(t.legajo), avisos: avs })
+    let cruce = await buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: excepcionDescansoDe(t.legajo), avisos: avs })
+    cruce = await resolverForzadoDescanso(cruce, efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo, 'Guardar', () => buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: true, avisos: avs }))
     if (cruce) {
       const nombre = efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo
       alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ${textoCruce(cruce)}.\n\nNo se guardó nada.`)
@@ -3881,7 +3892,8 @@ export default function AdminApp() {
       const b = await disponibilidadObligatoria(n.legajo, n.dia, n.turno, n.mes, n.anio)
       if (b) { alert(textoBloqueoDisponibilidad(efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo, b, 'guardó')); return }
     }
-    const cruce = await buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: excepcionDescansoDe(n.legajo), avisos: avs })
+    let cruce = await buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: excepcionDescansoDe(n.legajo), avisos: avs })
+    cruce = await resolverForzadoDescanso(cruce, efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo, 'Guardar', () => buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: true, avisos: avs }))
     if (cruce) {
       const nombre = efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo
       alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ${textoCruce(cruce)}.\n\nNo se guardó nada.`)
@@ -3945,10 +3957,12 @@ export default function AdminApp() {
       const nombreOrigen = nombreCompleto(origenItem.legajo)
       const nombreOcupante = nombreCompleto(ocupante.legajo)
       const avsDrop = []
-      const [cruceOrigen, cruceOcupante] = await Promise.all([
+      let [cruceOrigen, cruceOcupante] = await Promise.all([
         buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsDrop }),
         buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id, { excepcionMismoDestino: excepcionDescansoDe(ocupante.legajo), avisos: avsDrop }),
       ])
+      cruceOrigen = await resolverForzadoDescanso(cruceOrigen, nombreOrigen, 'Intercambiar', () => buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: true, avisos: avsDrop }))
+      cruceOcupante = await resolverForzadoDescanso(cruceOcupante, nombreOcupante, 'Intercambiar', () => buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id, { excepcionMismoDestino: true, avisos: avsDrop }))
       const estricto = reglasDefinitivasVigentes(MES, ANIO)
       const dispOrigen = estricto ? null : chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
       const dispOcupante = estricto ? null : chequearDisponibilidadTurno(ocupante.legajo, origenItem.turno)
@@ -4003,7 +4017,8 @@ export default function AdminApp() {
         return
       }
       const avsMov = []
-      const cruce = await buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsMov })
+      let cruce = await buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsMov })
+      cruce = await resolverForzadoDescanso(cruce, nombreCompleto(origenItem.legajo), 'Mover', () => buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: true, avisos: avsMov }))
       const estrictoMov = reglasDefinitivasVigentes(MES, ANIO)
       const dispAviso = estrictoMov ? null : chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
       if (estrictoMov && origenItem.turno !== destino.turno) {
