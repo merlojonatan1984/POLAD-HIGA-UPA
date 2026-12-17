@@ -51,7 +51,7 @@ const OPERACIONES_PERMITIDAS = new Set(['select', 'insert', 'update', 'delete', 
 
 // Funciones SQL que este panel puede llamar (lista cerrada). La función es TRANSACCIONAL: guarda los objetivos de cantidad fija
 // todos juntos o ninguno (ver SQL/cantidad_fija_instalacion.sql). Solo se llama con sesión de administrador válida.
-const FUNCIONES_PERMITIDAS = new Set(['polad_aplicar_ajustes_objetivo', 'polad_intercambiar_turnos'])
+const FUNCIONES_PERMITIDAS = new Set(['polad_aplicar_ajustes_objetivo', 'polad_intercambiar_turnos', 'polad_guardar_turno_excepcion'])
 
 // Mismo esquema de token que arma pages/api/auth-login.js:
 // "<legajo>:<vence-timestamp-ms>:<firma-hmac-sha256-hex>"
