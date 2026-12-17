@@ -114,10 +114,14 @@ function describirViolacion(k) {
 }
 function tipoViolacion(k) { const t = k.split(':')[0]; return t === 'sup' ? 'superposicion' : t === 'cad' ? 'cadena' : 'descanso_post' }
 // ¿Se puede agregar `candidatos` a `existentes` sin crear NINGUNA violación nueva? (lo ya existente no se juzga)
-function reglaAbsolutaOk(existentes, candidatos) {
+function reglaAbsolutaOk(existentes, candidatos, opts) {
   const antes = violacionesDeReglas(existentes)
   const despues = violacionesDeReglas([...existentes, ...candidatos])
-  for (const [k, n] of despues) if (n > (antes.get(k) || 0)) return { ok: false, motivo: describirViolacion(k), tipo: tipoViolacion(k) }
+  const excepcionCadena = !!(opts && opts.excepcionCadena)   // solo la confirma el administrador a mano, guardia por guardia
+  for (const [k, n] of despues) if (n > (antes.get(k) || 0)) {
+    if (excepcionCadena && (k.startsWith('cad:') || k.startsWith('post:'))) continue   // la superposición ('sup:') NUNCA se saltea
+    return { ok: false, motivo: describirViolacion(k), tipo: tipoViolacion(k) }
+  }
   return { ok: true }
 }
 // Tope ABSOLUTO de 180 hs por mes sumando los tres destinos (HIGA y UPA 12 hs por guardia, MODULAR 8 hs). Vale para todas las modalidades.
@@ -180,15 +184,29 @@ function textoCruce(c) {
   if (c.motivo) return `esta guardia ${c.motivo}`
   return `ya tiene un turno "${c.turno}" en ${c.lugar} el día ${c.dia} (${c.sector}), que se superpone en horario real con este turno`
 }
-// FORZADO MANUAL del descanso de 12 hs del MISMO destino (HIGA / UPA): solo cuando el ÚNICO bloqueo es esa regla y solo en operaciones MANUALES
-// que el administrador confirma una por una. Nunca se saltean la superposición, las 24 hs seguidas máximas, las 12 hs posteriores a 24 hs,
-// el tope de 180 hs ni la disponibilidad. Las herramientas automáticas (Asignar todos, Completar día, asignación rápida) NO lo usan nunca.
-// `rehacer()` vuelve a evaluar TODAS las demás reglas (con la excepción solo del descanso del mismo destino) y devuelve otro bloqueo o null.
-async function resolverForzadoDescanso(cruce, nombre, accion, rehacer) {
-  if (!cruce || cruce.errorLectura || cruce.tipo !== 'descanso_mismo') return cruce
-  const ok = confirm(`⚠ DESCANSO DE 12 HS — ${nombre} ${textoCruce(cruce)}.\n\nEs la regla de 12 hs entre guardias del mismo destino.\n\n¿${accion} IGUAL?\n\nSolo se saltea esa regla para ESTA guardia. Siguen bloqueadas las superposiciones, más de 24 hs seguidas, el descanso de 12 hs tras 24 hs y el tope de 180 hs.\n\nAceptar = ${accion} igual · Cancelar = no se guarda nada.`)
-  if (!ok) return cruce
-  return await rehacer()
+// FORZADO MANUAL, SOLO POR EXCEPCIÓN Y SOLO SI EL ADMINISTRADOR LO CONFIRMA, guardia por guardia, en operaciones MANUALES:
+//   · descanso de 12 hs del MISMO destino (HIGA / UPA);
+//   · límite de 24 hs seguidas y 12 hs de descanso posteriores a 24 hs (sumando los tres destinos), salvo en el intercambio.
+// NUNCA se saltean: la superposición en horario real, el tope de 180 hs ni la disponibilidad. Las herramientas automáticas
+// (Asignar todos, Completar día, asignación rápida) NO usan jamás estas excepciones.
+// `evaluar(ex)` vuelve a evaluar TODAS las demás reglas con las excepciones ya otorgadas y devuelve otro bloqueo o null.
+// Devuelve { cruce, ex }: `cruce` es el bloqueo que queda (null = se puede guardar) y `ex.cadena` indica si hay que guardar por la vía de excepción.
+async function resolverForzados(cruce, nombre, accion, evaluar, permitirCadena) {
+  const ex = { descanso: false, cadena: false }
+  let actual = cruce
+  for (let vuelta = 0; vuelta < 3; vuelta++) {
+    if (!actual || actual.errorLectura) break
+    let texto = null
+    if (actual.tipo === 'descanso_mismo' && !ex.descanso) {
+      texto = `⚠ DESCANSO DE 12 HS — ${nombre} ${textoCruce(actual)}.\n\nEs la regla de 12 hs entre guardias del mismo destino.\n\n¿${accion} IGUAL, POR EXCEPCIÓN?\n\nSolo se saltea esa regla para ESTA guardia. Siguen bloqueadas las superposiciones, las 24 hs seguidas, el descanso de 12 hs tras 24 hs y el tope de 180 hs.\n\nAceptar = ${accion} igual · Cancelar = no se guarda nada.`
+    } else if ((actual.tipo === 'cadena' || actual.tipo === 'descanso_post') && permitirCadena && !ex.cadena) {
+      texto = `⚠ EXCEPCIÓN A LAS 24 HS — ${nombre} ${textoCruce(actual)}.\n\nEs el límite de 24 hs seguidas y el descanso de 12 hs que sigue a 24 hs (sumando los tres destinos).\n\n¿${accion} IGUAL, POR EXCEPCIÓN?\n\nSolo se saltea esa regla para ESTA guardia. Siguen bloqueadas las superposiciones y el tope de 180 hs.\n\nAceptar = ${accion} igual · Cancelar = no se guarda nada.`
+    } else break
+    if (!confirm(texto)) return { cruce: actual, ex: null }
+    if (actual.tipo === 'descanso_mismo') ex.descanso = true; else ex.cadena = true
+    actual = await evaluar(ex)
+  }
+  return { cruce: actual, ex }
 }
 // ═════ VIGÍA ENTRE DESTINOS ═════
 // Mira SIEMPRE los tres destinos (por legajo normalizado, mes anterior / actual / siguiente) y distingue:
@@ -264,7 +282,7 @@ async function buscarCruceOtroLugar(legajo, dia, turno, lugarPropio, mes, anio, 
   }
   if (reglasDefinitivasVigentes(mes, anio)) {
     const cand = [{ s: rangoCand[0], e: rangoCand[1], lugar: lugarPropio }]
-    const r = reglaAbsolutaOk(propios, cand)
+    const r = reglaAbsolutaOk(propios, cand, { excepcionCadena: !!opts.excepcionCadena })
     if (!r.ok) return { motivo: r.motivo, tipo: r.tipo }
     // Tope absoluto de 180 hs mensuales sumando los tres destinos (sin excepciones)
     const hs = horasMesDePersona(vent, legajo, idExcluir), hc = horasDeLugarG(lugarPropio)
@@ -3792,6 +3810,18 @@ export default function AdminApp() {
     const txt = { SUPERPOSICION: 'la base rechazó la guardia: se superpone en horario real con otra guardia de la misma persona', CADENA_24H: 'la base rechazó la guardia: superaría las 24 hs consecutivas sumando los tres destinos', DESCANSO_POST_24H: 'la base rechazó la guardia: no respeta las 12 hs de descanso obligatorio posteriores a 24 hs seguidas', TOPE_180H: 'la base rechazó la guardia: superaría el tope de 180 hs mensuales sumando los tres destinos', CAMBIO_SIMULTANEO: 'otra persona modificó estas guardias mientras trabajabas', INTERCAMBIO_INVALIDO: 'el intercambio no es válido' }[mm[1]]
     return (txt || m) + (det ? ` (${det})` : '')
   }
+  // Guardado por EXCEPCIÓN de las 24 hs (solo tras la confirmación del administrador): una función SQL transaccional que saltea ÚNICAMENTE
+  // el control de cadena de 24 hs / descanso posterior; la superposición y el tope de 180 hs los sigue controlando la base.
+  // Si falta instalar el SQL, no se guarda nada.
+  async function guardarTurnoConExcepcion(accion, id, d) {
+    const { error } = await supabase.rpc('polad_guardar_turno_excepcion', {
+      p_accion: accion, p_id: id == null ? null : String(id), p_legajo: String(d.legajo), p_mes: d.mes, p_anio: d.anio, p_dia: d.dia, p_turno: d.turno, p_sector: d.sector,
+    })
+    if (error && /does not exist|no existe|not found|Could not find|PGRST202|42883/i.test(String(error.message || '') + ' ' + String(error.code || ''))) {
+      return { error: { message: 'Falta instalar el SQL de excepciones (polad_guardar_turno_excepcion). No se guardó nada.' } }
+    }
+    return { error }
+  }
   // DISPONIBILIDAD OBLIGATORIA (desde enero 2027): nadie puede recibir una guardia en un día y turno que NO ofreció en ESTE destino. No hay «igual».
   // Se lee SIEMPRE de nuevo desde la base; si la lectura falla, se detiene la operación. Antes de enero 2027 se conserva el aviso con confirmación.
   async function disponibilidadObligatoria(legajo, dia, turno, mes, anio) {
@@ -3820,14 +3850,16 @@ export default function AdminApp() {
         if (b) { alert(textoBloqueoDisponibilidad(efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo, b, 'guardó')); return }
       }
     }
-    let cruce = await buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: excepcionDescansoDe(t.legajo), avisos: avs })
-    cruce = await resolverForzadoDescanso(cruce, efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo, 'Guardar', () => buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: true, avisos: avs }))
+    const evalEd = ex => buscarCruceOtroLugar(t.legajo, parseInt(t.dia), t.turno, lugarDeSectorGlobal(t.sector), MES, ANIO, t.id, { excepcionMismoDestino: excepcionDescansoDe(t.legajo) || !!(ex && ex.descanso), excepcionCadena: !!(ex && ex.cadena), avisos: avs })
+    const { cruce, ex: exEd } = await resolverForzados(await evalEd(null), efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo, 'Guardar', evalEd, true)
     if (cruce) {
       const nombre = efectivos.find(e => e.legajo === t.legajo)?.nombre || t.legajo
       alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ${textoCruce(cruce)}.\n\nNo se guardó nada.`)
       return
     }
-    const { error: errEd } = await supabase.from('turnos').update({ legajo: t.legajo, turno: t.turno, sector: t.sector }).eq('id', t.id)
+    const { error: errEd } = exEd && exEd.cadena
+      ? await guardarTurnoConExcepcion('update', t.id, { legajo: t.legajo, mes: MES, anio: ANIO, dia: parseInt(t.dia), turno: t.turno, sector: t.sector })
+      : await supabase.from('turnos').update({ legajo: t.legajo, turno: t.turno, sector: t.sector }).eq('id', t.id)
     if (errEd) { alert('❌ No se guardó: ' + describirErrorTurnos(errEd)); return }
     setModalTurno(null); await cargarTodo()
     if (avs.length) alert(avs.map(a => a.texto).join('\n\n'))
@@ -3892,14 +3924,16 @@ export default function AdminApp() {
       const b = await disponibilidadObligatoria(n.legajo, n.dia, n.turno, n.mes, n.anio)
       if (b) { alert(textoBloqueoDisponibilidad(efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo, b, 'guardó')); return }
     }
-    let cruce = await buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: excepcionDescansoDe(n.legajo), avisos: avs })
-    cruce = await resolverForzadoDescanso(cruce, efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo, 'Guardar', () => buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: true, avisos: avs }))
+    const evalAg = ex => buscarCruceOtroLugar(n.legajo, parseInt(n.dia), n.turno, lugarDeSectorGlobal(n.sector), n.mes, n.anio, null, { excepcionMismoDestino: excepcionDescansoDe(n.legajo) || !!(ex && ex.descanso), excepcionCadena: !!(ex && ex.cadena), avisos: avs })
+    const { cruce, ex: exAg } = await resolverForzados(await evalAg(null), efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo, 'Guardar', evalAg, true)
     if (cruce) {
       const nombre = efectivos.find(e => e.legajo === n.legajo)?.nombre || n.legajo
       alert(`⛔ CRUCE DE HORARIO — no se guardó\n\n${nombre} ${textoCruce(cruce)}.\n\nNo se guardó nada.`)
       return
     }
-    const { error } = await supabase.from('turnos').insert([n])
+    const { error } = exAg && exAg.cadena
+      ? await guardarTurnoConExcepcion('insert', null, { legajo: n.legajo, mes: parseInt(n.mes), anio: parseInt(n.anio), dia: parseInt(n.dia), turno: n.turno, sector: n.sector })
+      : await supabase.from('turnos').insert([n])
     if (error) { alert('❌ Error guardando: ' + describirErrorTurnos(error)); return }
     setModalTurno(null); await cargarTodo()
     if (avs.length) alert(avs.map(a => a.texto).join('\n\n'))
@@ -3961,8 +3995,8 @@ export default function AdminApp() {
         buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsDrop }),
         buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id, { excepcionMismoDestino: excepcionDescansoDe(ocupante.legajo), avisos: avsDrop }),
       ])
-      cruceOrigen = await resolverForzadoDescanso(cruceOrigen, nombreOrigen, 'Intercambiar', () => buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: true, avisos: avsDrop }))
-      cruceOcupante = await resolverForzadoDescanso(cruceOcupante, nombreOcupante, 'Intercambiar', () => buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id, { excepcionMismoDestino: true, avisos: avsDrop }))
+      cruceOrigen = (await resolverForzados(cruceOrigen, nombreOrigen, 'Intercambiar', ex => buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: true, avisos: avsDrop }), false)).cruce
+      cruceOcupante = (await resolverForzados(cruceOcupante, nombreOcupante, 'Intercambiar', ex => buscarCruceOtroLugar(ocupante.legajo, filtroDia, origenItem.turno, lugarDeSectorGlobal(origenItem.sector), MES, ANIO, ocupante.id, { excepcionMismoDestino: true, avisos: avsDrop }), false)).cruce
       const estricto = reglasDefinitivasVigentes(MES, ANIO)
       const dispOrigen = estricto ? null : chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
       const dispOcupante = estricto ? null : chequearDisponibilidadTurno(ocupante.legajo, origenItem.turno)
@@ -3999,8 +4033,8 @@ export default function AdminApp() {
       // Intercambio ATÓMICO en la base: las dos modificaciones o ninguna (y verifica que nadie las haya cambiado mientras tanto).
       // Si falta instalar la función SQL, NO se hace el intercambio con dos actualizaciones sueltas.
       const { error: errSwap } = await supabase.rpc('polad_intercambiar_turnos', {
-        p_id_a: origenItem.id, p_sector_a: origenItem.sector, p_turno_a: origenItem.turno,
-        p_id_b: ocupante.id, p_sector_b: ocupante.sector, p_turno_b: ocupante.turno,
+        p_id_a: String(origenItem.id), p_sector_a: origenItem.sector, p_turno_a: origenItem.turno,
+        p_id_b: String(ocupante.id), p_sector_b: ocupante.sector, p_turno_b: ocupante.turno,
       })
       if (errSwap) {
         const m = String(errSwap.message || '')
@@ -4017,8 +4051,8 @@ export default function AdminApp() {
         return
       }
       const avsMov = []
-      let cruce = await buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo), avisos: avsMov })
-      cruce = await resolverForzadoDescanso(cruce, nombreCompleto(origenItem.legajo), 'Mover', () => buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: true, avisos: avsMov }))
+      const evalMv = ex => buscarCruceOtroLugar(origenItem.legajo, filtroDia, destino.turno, lugarDeSectorGlobal(destino.sector), MES, ANIO, origenItem.id, { excepcionMismoDestino: excepcionDescansoDe(origenItem.legajo) || !!(ex && ex.descanso), excepcionCadena: !!(ex && ex.cadena), avisos: avsMov })
+      const { cruce, ex: exMv } = await resolverForzados(await evalMv(null), nombreCompleto(origenItem.legajo), 'Mover', evalMv, true)
       const estrictoMov = reglasDefinitivasVigentes(MES, ANIO)
       const dispAviso = estrictoMov ? null : chequearDisponibilidadTurno(origenItem.legajo, destino.turno)
       if (estrictoMov && origenItem.turno !== destino.turno) {
@@ -4037,7 +4071,9 @@ export default function AdminApp() {
         const ok = confirm(`⚠ ATENCIÓN\n\n${nombre}: ${partes.join(' ')}\n\n¿Mover igual?`)
         if (!ok) return
       }
-      const { error } = await supabase.from('turnos').update({ sector: destino.sector, turno: destino.turno }).eq('id', origenItem.id)
+      const { error } = exMv && exMv.cadena
+        ? await guardarTurnoConExcepcion('update', origenItem.id, { legajo: origenItem.legajo, mes: MES, anio: ANIO, dia: filtroDia, turno: destino.turno, sector: destino.sector })
+        : await supabase.from('turnos').update({ sector: destino.sector, turno: destino.turno }).eq('id', origenItem.id)
       if (error) { alert('❌ Error al mover: ' + describirErrorTurnos(error)); return }
       if (avsMov.length) { await cargarTodo(); alert(avsMov.map(a => a.texto).join('\n\n')); return }
     }
